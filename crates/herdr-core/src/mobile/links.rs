@@ -37,6 +37,9 @@ fn mime(name: &str) -> Option<&'static str> {
         "gif" => Some("image/gif"),
         "webp" => Some("image/webp"),
         "pdf" => Some("application/pdf"),
+        "docx" => Some("application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+        "pptx" => Some("application/vnd.openxmlformats-officedocument.presentationml.presentation"),
+        "xlsx" => Some("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
         "txt" | "md" | "csv" | "log" | "json" => Some("text/plain; charset=utf-8"),
         _ => None,
     }
@@ -170,10 +173,18 @@ async fn respond(mut stream: TcpStream, tickets: &Tickets, root: &Path) -> std::
     if let Some(name) = name
         && let Some(kind) = mime(&name)
     {
+        // RFC 8187, encoding every byte that is not plainly safe in a header.
+        let saved_as: String = name
+            .bytes()
+            .map(|b| match b {
+                b'.' | b'-' | b'_' | b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' => char::from(b).to_string(),
+                _ => format!("%{b:02X}"),
+            })
+            .collect();
         let dir = root.to_owned();
         if let Ok(Some(data)) = tokio::task::spawn_blocking(move || read(&dir, &name)).await {
             let headers = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Disposition: inline; filename*=UTF-8''{saved_as}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n",
                 data.len()
             );
             stream.write_all(headers.as_bytes()).await?;
@@ -222,7 +233,10 @@ mod tests {
             client.read_to_end(&mut bytes).await.unwrap();
             bytes
         }
-        assert!(fetch(links.addr, key).await.ends_with(b"\x89PNG\x00\xff"));
+        let got = fetch(links.addr, key).await;
+        assert!(got.ends_with(b"\x89PNG\x00\xff"));
+        // The URL has no name, so a download needs one to open in the right app.
+        assert!(String::from_utf8_lossy(&got).contains("filename*=UTF-8''example%20file.png\r\n"));
         assert!(fetch(links.addr, "example.png").await.starts_with(b"HTTP/1.1 404"));
         links.tickets.lock().unwrap()[0].until = Instant::now();
         assert!(fetch(links.addr, key).await.starts_with(b"HTTP/1.1 404"));

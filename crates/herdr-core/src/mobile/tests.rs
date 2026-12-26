@@ -33,6 +33,9 @@ fn separate_placement_and_unrelated_bytes() {
 fn links_only_for_exported_files() {
     let root = std::path::Path::new("/tmp/reports");
     assert_eq!(super::links::candidate(root, "see /tmp/reports/a.png"), Some("a.png"));
+    for office in ["報告.docx", "a.pptx", "a.xlsx"] {
+        assert_eq!(super::links::candidate(root, &format!("/tmp/reports/{office}")), Some(office));
+    }
     for bad in [
         "/tmp/reports/../a.png",
         "/tmp/reports/.env",
