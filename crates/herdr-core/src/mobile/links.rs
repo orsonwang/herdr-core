@@ -92,23 +92,47 @@ impl Links {
         Some(Self { root, addr, tickets, task })
     }
 
+    pub(crate) fn restore(&self, text: &str, rows: u16, paint: &mut Vec<u8>) {
+        let mut row = rows;
+        for line in text.lines().rev().take(rows as usize) {
+            if row < 2 {
+                break;
+            }
+            if let Some(name) = candidate(&self.root, line)
+                && let Some(url) = self.issue(name, true)
+            {
+                paint
+                    .extend_from_slice(format!("\x1b7\x1b[{};1H\x1b[0m\x1b[2K{}\x1b8", row, url.trim_end()).as_bytes());
+                row -= 1;
+                if rows - row >= 3 {
+                    break;
+                }
+            }
+        }
+    }
+
     pub(crate) fn link(&self, line: &str) -> Option<String> {
-        let name = candidate(&self.root, line)?;
+        self.issue(candidate(&self.root, line)?, false)
+    }
+
+    fn issue(&self, name: &str, reuse: bool) -> Option<String> {
         let mut tickets = self.tickets.lock().ok()?;
         let now = Instant::now();
         tickets.retain(|t| t.until > now);
-        if tickets.iter().any(|t| t.name == name) {
-            return None;
+        if let Some(t) = tickets.iter().find(|t| t.name == name) {
+            return reuse.then(|| format!("http://{}/{}", self.addr, t.key));
         }
         if tickets.len() >= 32 {
             tickets.pop_front();
         }
-        // Keep a link within 42 cells for common phone widths.
+        // Herdr Android stops recognising URLs at a visual line break.
+        let prefix = format!("http://{}/", self.addr);
+        let length = 41usize.saturating_sub(prefix.len()).clamp(12, 16);
         const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-        let mut bytes = [0u8; 15];
+        let mut bytes = [0u8; 16];
         crate::platform::random_bytes(&mut bytes);
-        let key: String = bytes.iter().map(|b| ALPHABET[*b as usize % ALPHABET.len()] as char).collect();
-        let url = format!("http://{}/{}\r\n", self.addr, key);
+        let key: String = bytes[..length].iter().map(|b| ALPHABET[*b as usize % ALPHABET.len()] as char).collect();
+        let url = format!("{prefix}{key}\r\n");
         tickets.push_back(Ticket { name: name.into(), key, until: now + TTL });
         Some(url)
     }
@@ -171,12 +195,18 @@ mod tests {
         let file = dir.join("example file.png");
         std::fs::write(&file, b"\x89PNG\x00\xff").unwrap();
         let local = Ipv4Addr::LOCALHOST;
-        let links = Links::listen(local, local, dir.clone()).await.unwrap();
+        let mut links = Links::listen(local, local, dir.clone()).await.unwrap();
+        let listener = links.addr;
+        links.addr = "100.100.100.100:65535".parse().unwrap();
         let display = format!("{}/example file.png", dir.display());
         let path = display.as_str();
         let url = links.link(path).unwrap();
         assert!(links.link(path).is_none());
         let key = url.trim().rsplit('/').next().unwrap();
+        // Android stops link detection at the first visual line break.
+        assert!(url.trim().len() <= 41);
+        assert!(key.len() >= 12);
+        links.addr = listener;
         async fn fetch(addr: SocketAddr, key: &str) -> Vec<u8> {
             let mut client = TcpStream::connect(addr).await.unwrap();
             client.write_all(format!("GET /{key} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes()).await.unwrap();

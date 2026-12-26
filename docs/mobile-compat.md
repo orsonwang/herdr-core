@@ -22,7 +22,7 @@ Open a live terminal on the phone and run this on the connected host with a smal
 kitten icat --transfer-mode=stream --unicode-placeholder /path/to/test.png
 ```
 
-The filter converts explicit rectangular virtual placements with image ID, columns and rows into direct placements at the first cell. It handles the RGB image ID and optional high byte. It does not reconstruct pixels missing from a saved screen. Redraw the image after connecting. Partial scrolling, cropped or overlapping placements, omitted coordinates and multiple placements of one image can differ from desktop rendering.
+The filter converts explicit rectangular virtual placements with image ID, columns and rows into direct placements at the first cell. It handles the RGB image ID and optional high byte. On reconnect, the first paint reuses complete inline uploads captured by this core. The in-memory cache holds up to 32 completed uploads totaling 2 MiB per live terminal, plus one in-progress transfer of up to 2 MiB. Old uploads, files referenced by path and pixels from before a core restart cannot be recovered. Redraw those images after connecting. Partial scrolling, cropped or overlapping placements, omitted coordinates and multiple placements of one image can differ from desktop rendering.
 
 ## File links
 
@@ -30,7 +30,7 @@ Use a dedicated, trusted export directory. Only put files there that the phone m
 
 Print an absolute path on its own line, such as `echo /home/me/mobile-exports/report.pdf`. A mobile viewer gets a plain HTTP URL after the line. Open it in the phone browser. HTTP runs inside the Tailscale tunnel. A path printed by any program can create a link. Files are checked and read when requested, so a missing file returns 404 and changed content can be served. Do not use a directory writable by untrusted users.
 
-Only direct children are supported. Hidden files, symlinks, subdirectories and files over 16 MiB are excluded. Formats include PNG, JPEG, GIF, WebP, PDF, plain text, Markdown, CSV, logs and JSON. Links expire after five minutes or when the connection ends. Each connection retains up to 32 links. A duplicate path is suppressed until its link expires. Full-screen programs may overwrite the inserted URL or move the cursor when an extra line appears. Printed paths without a newline do not trigger a link.
+Only direct children are supported. Hidden files, symlinks, subdirectories and files over 16 MiB are excluded. Formats include PNG, JPEG, GIF, WebP, PDF, plain text, Markdown, CSV, logs and JSON. Links expire after five minutes or when the connection ends. Each connection retains up to 32 links. A duplicate path is suppressed until its link expires. Links are limited to 41 ASCII characters for portrait mode. On reconnect, up to three visible file paths receive fresh links at the bottom of the screen. These may temporarily cover the bottom rows. Full-screen programs may overwrite the inserted URL or move the cursor when an extra line appears. Printed paths without a newline do not trigger a link.
 
 ## Verification
 
@@ -38,4 +38,4 @@ Use the Rust version pinned by CI, Zig 0.16.0 and the pinned Ghostty submodule. 
 
 ### Development verification
 
-On Linux, an isolated v0.1.23-based server and a framed client using a simulated SSH source were tested with a live PTY. An actual `kitten icat --unicode-placeholder --transfer-mode=stream` run emitted one direct placement and no U+10EEEE cells after translation. A connected Android device fetched the temporary URLs over Tailscale. The text and PNG responses matched the original files byte for byte. Firefox on Android also displayed the expected text and PNG using the generated URLs. ADB launched the browser. This does not test the native Herdr Android renderer or tap handling against the patched server.
+On Linux, an isolated v0.1.23-based server and a framed client using a simulated SSH source were tested with a live PTY. An actual `kitten icat --unicode-placeholder --transfer-mode=stream` run emitted one direct placement and no U+10EEEE cells after translation. A connected Android device fetched the temporary URLs over Tailscale. The text and PNG responses matched the original files byte for byte. Firefox on Android also displayed the expected text and PNG using the generated URLs. ADB launched the browser. The installed Android app was tested separately with a live terminal and a 41-column viewport.

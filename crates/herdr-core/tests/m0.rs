@@ -312,6 +312,17 @@ fn mobile_connect_changes_only_its_live_view() {
     let got = String::from_utf8_lossy(&got);
     assert!(got.contains("a=p,i=1,c=1,r=1,C=1"), "{got:?}");
     assert!(!got.contains('\u{10eeee}'));
+    // A second attach gets the current screen, with the original image data.
+    let mut req = req;
+    req["id"] = json!(3);
+    input.write_all(&wire::encode(0, wire::DATA, req.to_string().as_bytes())).unwrap();
+    let response: Value = serde_json::from_slice(&read_frame(&mut output).2).unwrap();
+    let second = response["result"]["channel"].as_u64().unwrap() as u32;
+    let (ch, _, data) = read_frame(&mut output);
+    assert_eq!(ch, second);
+    let restored = String::from_utf8_lossy(&data);
+    assert!(restored.contains("a=t,i=1") && restored.contains("/wAA") && restored.contains("a=p,i=1"), "{restored:?}");
+    assert!(!restored.contains('\u{10eeee}'));
     drop(input);
     assert!(child.wait().unwrap().success());
 }

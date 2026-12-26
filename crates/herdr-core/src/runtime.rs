@@ -51,6 +51,7 @@ pub struct State {
     pub reg: Registry,
     pub docs: std::collections::BTreeMap<String, crate::api::DocGetResult>,
     pub screens: HashMap<u32, Screen>,
+    pub(crate) mobile_images: Option<HashMap<u32, crate::mobile::Cache>>,
     pub relays: HashMap<u32, Relay>,
     /// One deadline per terminal; image streams replace it instead of spawning timers.
     pub image_deadlines: HashMap<u32, (u64, tokio::time::Instant)>,
@@ -193,8 +194,18 @@ impl Core {
             stop: Notify::new(),
             restart: Default::default(),
             registry_writer: RegistryWriter::new(paths.state.join("terminals.json"))?,
+            state: Mutex::new(State {
+                reg,
+                docs,
+                machines,
+                peers,
+                mobile_images: crate::config::load(&paths.config)
+                    .ok()
+                    .and_then(|c| c.mobile_peer)
+                    .map(|_| HashMap::new()),
+                ..Default::default()
+            }),
             paths,
-            state: Mutex::new(State { reg, docs, machines, peers, ..Default::default() }),
             changed: Notify::new(),
             jobs,
             jobs_rx: Mutex::new(Some(jobs_rx)),
@@ -539,6 +550,9 @@ impl Core {
                 rec.win32_input = on;
             }
             st.screens.insert(id, screen);
+            if let Some(images) = &mut st.mobile_images {
+                images.remove(&id);
+            }
             st.relays.remove(&id); // half a sequence from the old link must not prefix the new
             rec.pid = Some(h.pid);
             rec.cols = h.cols;
@@ -841,6 +855,9 @@ impl Core {
         self.queue_resize_paints(st, id, None);
         for v in st.viewers.remove(&id).unwrap_or_default() {
             v.conn.with(|out| out.finish(v.channel, end.to_string().as_bytes()));
+        }
+        if let Some(images) = &mut st.mobile_images {
+            images.remove(&id);
         }
         st.relays.remove(&id);
         if let Some(snapshot) = st.screens.remove(&id).and_then(|s| s.snapshot())

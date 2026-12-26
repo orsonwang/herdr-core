@@ -99,7 +99,20 @@ impl Core {
         if !req.observe {
             self.apply_size(&mut st, id);
         }
-        let paint = first_paint(&st, id, req.history);
+        let mut paint = first_paint(&st, id, req.history);
+        if let Some(links) = conn.mobile.get() {
+            let st = &mut *st;
+            let images = st.mobile_images.get_or_insert_with(Default::default).entry(id).or_default();
+            let filter = st.viewers.get_mut(&id).unwrap().last_mut().unwrap().mobile.as_mut().unwrap();
+            images.seed(filter);
+            paint = filter.output(&paint, None);
+            if let Some(links) = links
+                && filter.complete()
+            {
+                let screen = &st.screens[&id];
+                links.restore(&screen.visible_text(), screen.size().1, &mut paint);
+            }
+        }
         st.viewers.get_mut(&id).unwrap().last_mut().unwrap().repaint_pending = false;
         conn.with(|out| {
             out.open_paused(channel);
@@ -194,6 +207,9 @@ impl Core {
             paint.extend_from_slice(&out[at..]);
             paint
         });
+        if let Some(cache) = &mut st.mobile_images {
+            cache.entry(id).or_default().observe(&out);
+        }
         let mut behind = Vec::new();
         for (index, v) in st.viewers.get_mut(&id).into_iter().flatten().enumerate().filter(|_| !scrolling) {
             if v.repaint_pending {

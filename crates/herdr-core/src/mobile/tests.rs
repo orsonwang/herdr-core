@@ -43,3 +43,22 @@ fn links_only_for_exported_files() {
         assert_eq!(super::links::candidate(root, bad), None);
     }
 }
+
+#[test]
+fn replay_keeps_complete_inline_chunks_and_forgets_deleted_uploads() {
+    let mut cache = Cache::default();
+    let mut filter = Filter::default();
+    let upload = b"\x1b_Ga=t,i=1,f=100,m=1;AAAA\x1b\\\x1b_Gm=0;BBBB\x1b\\\x1b_Ga=p,U=1,i=1,c=1,r=1;\x1b\\";
+    for byte in upload.chunks(1) {
+        cache.observe(byte);
+    }
+    cache.seed(&mut filter);
+    let first = "\x1b[38;2;0;0;1m\u{10eeee}\u{305}\u{305}";
+    let output = String::from_utf8(filter.feed(first.as_bytes())).unwrap();
+    assert!(output.contains("m=1;AAAA") && output.contains("m=0;BBBB") && output.contains("a=p,i=1"));
+    assert!(!String::from_utf8(filter.feed(first.as_bytes())).unwrap().contains("AAAA"));
+    cache.observe(b"\x1b_Ga=d,d=i,i=1;\x1b\\");
+    filter.reset();
+    cache.seed(&mut filter);
+    assert_eq!(filter.feed(first.as_bytes()), first.as_bytes());
+}

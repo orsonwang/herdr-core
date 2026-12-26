@@ -633,6 +633,14 @@ impl Terminal {
         String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(s.ptr, s.len) }).into_owned()
     }
 
+    /// Only the visible rows, joining soft wraps without reading scrollback.
+    pub fn visible_text(&self) -> String {
+        let (cols, rows) = self.size();
+        let last = (cols.saturating_sub(1), u32::from(rows.saturating_sub(1)));
+        let Some(sel) = self.select(ffi::POINT_ACTIVE, (0, 0), last) else { return String::new() };
+        String::from_utf8_lossy(&self.format(ffi::FORMAT_PLAIN, Some(&sel), false)).into_owned()
+    }
+
     /// The active screen and its scrollback as plain text, soft wraps joined.
     pub fn plain_text(&self) -> String {
         String::from_utf8_lossy(&self.format(ffi::FORMAT_PLAIN, None, false)).into_owned()

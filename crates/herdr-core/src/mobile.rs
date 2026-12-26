@@ -1,4 +1,6 @@
 //! Per-viewer translation. The PTY and shared screen keep the original bytes.
+mod cache;
+pub(crate) use cache::Cache;
 pub(crate) mod links;
 #[cfg(test)]
 mod tests;
@@ -20,6 +22,7 @@ pub(crate) fn mark(line: &mut Vec<u8>) {
 
 #[derive(Default)]
 pub(crate) struct Filter {
+    uploads: HashMap<u32, std::sync::Arc<Vec<u8>>>,
     images: HashMap<u32, (u16, u16)>,
     color: Option<u32>,
     pending: Vec<u8>,
@@ -29,7 +32,11 @@ pub(crate) struct Filter {
 const CELL: &[u8] = "\u{10eeee}".as_bytes();
 
 impl Filter {
+    pub fn complete(&self) -> bool {
+        self.pending.is_empty()
+    }
     pub fn reset(&mut self) {
+        self.uploads.clear();
         self.pending.clear();
         self.line.clear();
         self.color = None;
@@ -62,6 +69,7 @@ impl Filter {
         if self.images.len() >= 1024 {
             self.images.clear()
         }
+        self.uploads.remove(&id);
         self.images.insert(id, (cols, rows));
         if action == "T" {
             out.extend_from_slice(b"\x1b_Ga=t");
@@ -104,7 +112,7 @@ impl Filter {
     }
 
     // None asks for the rest of a split cell. Keep unrecognised cells unchanged.
-    fn cell(&self, bytes: &[u8], out: &mut Vec<u8>) -> Option<usize> {
+    fn cell(&mut self, bytes: &[u8], out: &mut Vec<u8>) -> Option<usize> {
         let mut end = CELL.len();
         let mut id = self.color?;
         let mut first = true;
@@ -132,6 +140,9 @@ impl Filter {
         }
         if let Some((cols, rows)) = self.images.get(&id) {
             if first {
+                if let Some(upload) = self.uploads.remove(&id) {
+                    out.extend_from_slice(&upload);
+                }
                 out.extend_from_slice(format!("\x1b_Ga=p,i={id},c={cols},r={rows},C=1,q=2;\x1b\\").as_bytes());
             }
             out.push(b' ');
