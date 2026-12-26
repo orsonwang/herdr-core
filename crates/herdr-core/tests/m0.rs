@@ -315,14 +315,31 @@ fn mobile_connect_changes_only_its_live_view() {
     // A second attach gets the current screen, with the original image data.
     let mut req = req;
     req["id"] = json!(3);
+    req["params"]["observe"] = json!(true);
+    req["params"]["resize_notifications"] = json!(true);
     input.write_all(&wire::encode(0, wire::DATA, req.to_string().as_bytes())).unwrap();
     let response: Value = serde_json::from_slice(&read_frame(&mut output).2).unwrap();
     let second = response["result"]["channel"].as_u64().unwrap() as u32;
-    let (ch, _, data) = read_frame(&mut output);
-    assert_eq!(ch, second);
+    // An observer hears the size first.
+    let (ch, kind, _) = read_frame(&mut output);
+    assert_eq!((ch, kind), (second, wire::RESIZE));
+    let (ch, kind, data) = read_frame(&mut output);
+    assert_eq!((ch, kind), (second, wire::DATA));
     let restored = String::from_utf8_lossy(&data);
     assert!(restored.contains("a=t,i=1") && restored.contains("/wAA") && restored.contains("a=p,i=1"), "{restored:?}");
     assert!(!restored.contains('\u{10eeee}'));
+    // So does the repaint after another viewer changes the size.
+    let _wide = Viewer::attach(&s, &t, 90, 30, json!({}));
+    let mut resized = false;
+    let repaint = loop {
+        let (ch, kind, data) = read_frame(&mut output);
+        resized |= ch == second && kind == wire::RESIZE;
+        if resized && ch == second && kind == wire::DATA {
+            break String::from_utf8_lossy(&data).into_owned();
+        }
+    };
+    assert!(repaint.contains("a=p,i=1"), "{repaint:?}");
+    assert!(!repaint.contains('\u{10eeee}'));
     drop(input);
     assert!(child.wait().unwrap().success());
 }

@@ -92,22 +92,20 @@ impl Links {
         Some(Self { root, addr, tickets, task })
     }
 
-    pub(crate) fn restore(&self, text: &str, rows: u16, paint: &mut Vec<u8>) {
-        let mut row = rows;
-        for line in text.lines().rev().take(rows as usize) {
-            if row < 2 {
-                break;
-            }
-            if let Some(name) = candidate(&self.root, line)
-                && let Some(url) = self.issue(name, true)
-            {
-                paint
-                    .extend_from_slice(format!("\x1b7\x1b[{};1H\x1b[0m\x1b[2K{}\x1b8", row, url.trim_end()).as_bytes());
-                row -= 1;
-                if rows - row >= 3 {
-                    break;
-                }
-            }
+    /// Appends links for the last three exported paths in `text` to a paint of `rows`.
+    /// They go just below the content, where a phone showing part of a taller screen
+    /// still sees them, or over the bottom rows of a full screen.
+    pub(crate) fn restore(&self, text: &str, rows: &[String], paint: &mut Vec<u8>) {
+        let limit = rows.len().saturating_sub(1).min(3);
+        let names = text.lines().rev().filter_map(|line| candidate(&self.root, line));
+        let mut urls: Vec<_> = names.filter_map(|name| self.issue(name, true)).take(limit).collect();
+        urls.dedup();
+        urls.reverse();
+        let used = rows.iter().rposition(|r| !r.trim().is_empty()).map_or(0, |last| last + 1);
+        // One blank row stays free: the cursor usually waits there.
+        let above = (used + 1).min(rows.len() - urls.len());
+        for (row, url) in (above + 1..).zip(&urls) {
+            paint.extend_from_slice(format!("\x1b7\x1b[{row};1H\x1b[0m\x1b[2K{}\x1b8", url.trim_end()).as_bytes());
         }
     }
 
@@ -206,6 +204,16 @@ mod tests {
         // Android stops link detection at the first visual line break.
         assert!(url.trim().len() <= 41);
         assert!(key.len() >= 12);
+        // A phone may show only the part of a taller screen around the text.
+        let restored = |used: usize| {
+            let mut rows = vec!["  ".to_string(); 41];
+            rows[..used].fill("x ".into());
+            let mut paint = Vec::new();
+            links.restore(path, &rows, &mut paint);
+            String::from_utf8(paint).unwrap()
+        };
+        assert!(restored(5).contains(&format!("\x1b[7;1H\x1b[0m\x1b[2K{}", url.trim())));
+        assert!(restored(41).contains("\x1b[41;1H"));
         links.addr = listener;
         async fn fetch(addr: SocketAddr, key: &str) -> Vec<u8> {
             let mut client = TcpStream::connect(addr).await.unwrap();
