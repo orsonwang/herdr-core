@@ -1,0 +1,240 @@
+//! Per-viewer translation. The PTY and shared screen keep the original bytes.
+pub(crate) mod links;
+#[cfg(test)]
+mod tests;
+use std::collections::HashMap;
+use std::net::Ipv4Addr;
+
+pub(crate) fn selected(peer: Option<Ipv4Addr>, ssh: &str) -> bool {
+    peer.is_some() && ssh.split_whitespace().next().and_then(|s| s.parse().ok()) == peer
+}
+
+pub(crate) fn mark(line: &mut Vec<u8>) {
+    let Ok(mut req) = serde_json::from_slice::<serde_json::Value>(line) else { return };
+    if req["method"] == "hello" && req["params"]["framed"] == true && req["params"]["core"].is_null() {
+        req["params"]["mobile_compat"] = true.into();
+        *line = req.to_string().into_bytes();
+        line.push(b'\n');
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Filter {
+    images: HashMap<u32, (u16, u16)>,
+    color: Option<u32>,
+    pending: Vec<u8>,
+    line: Vec<u8>,
+}
+
+const CELL: &[u8] = "\u{10eeee}".as_bytes();
+
+impl Filter {
+    pub fn reset(&mut self) {
+        self.pending.clear();
+        self.line.clear();
+        self.color = None;
+        self.images.clear();
+    }
+
+    fn graphics(&mut self, data: &[u8], out: &mut Vec<u8>) -> Option<()> {
+        let end = data.iter().position(|b| *b == b';').unwrap_or(data.len());
+        let header = std::str::from_utf8(&data[..end]).ok()?;
+        let field = |key| header.split(',').find_map(|s| s.strip_prefix(key));
+        let action = field("a=")?;
+        if action == "d" {
+            match field("d=").unwrap_or("a") {
+                "a" | "A" => self.images.clear(),
+                "i" | "I" => {
+                    self.images.remove(&field("i=")?.parse::<u32>().ok()?);
+                }
+                _ => {}
+            }
+        }
+        if field("U=") != Some("1") || !matches!(action, "p" | "T") {
+            return None;
+        }
+        let id = field("i=")?.parse::<u32>().ok()?;
+        let cols = field("c=")?.parse::<u16>().ok()?;
+        let rows = field("r=")?.parse::<u16>().ok()?;
+        if cols == 0 || rows == 0 || id == 0 {
+            return None;
+        }
+        if self.images.len() >= 1024 {
+            self.images.clear()
+        }
+        self.images.insert(id, (cols, rows));
+        if action == "T" {
+            out.extend_from_slice(b"\x1b_Ga=t");
+            for part in header.split(',') {
+                if !matches!(part.split('=').next().unwrap_or_default(), "a" | "U" | "c" | "r" | "C" | "p" | "z") {
+                    out.push(b',');
+                    out.extend_from_slice(part.as_bytes());
+                }
+            }
+            out.extend_from_slice(&data[end..]);
+            out.extend_from_slice(b"\x1b\\");
+        }
+        Some(())
+    }
+
+    fn sgr(&mut self, bytes: &[u8]) {
+        let Ok(s) = std::str::from_utf8(bytes) else { return };
+        let mut fields = s.split([';', ':']);
+        while let Some(part) = fields.next() {
+            match part {
+                "38" | "48" | "58" => {
+                    let n = match fields.next() {
+                        Some("2") => 3,
+                        Some("5") => 1,
+                        _ => return,
+                    };
+                    let mut id = 0;
+                    for _ in 0..n {
+                        let Some(v) = fields.find(|v| !v.is_empty()).and_then(|v| v.parse::<u8>().ok()) else { return };
+                        id = (id << 8) | u32::from(v);
+                    }
+                    if part == "38" {
+                        self.color = Some(id)
+                    }
+                }
+                "" | "0" | "39" => self.color = None,
+                _ => {}
+            }
+        }
+    }
+
+    // None asks for the rest of a split cell. Keep unrecognised cells unchanged.
+    fn cell(&self, bytes: &[u8], out: &mut Vec<u8>) -> Option<usize> {
+        let mut end = CELL.len();
+        let mut id = self.color?;
+        let mut first = true;
+        for i in 0..3 {
+            if i == 2 && self.images.contains_key(&id) {
+                break;
+            }
+            let b = *bytes.get(end)?;
+            let n = match b {
+                0xc0..=0xdf => 2,
+                0xe0..=0xef => 3,
+                _ => 0,
+            };
+            let mark = std::str::from_utf8(bytes.get(end..end + n)?).ok().and_then(|s| s.chars().next());
+            let Some(index) = mark.and_then(|m| MARKS.binary_search(&(m as u32)).ok()) else {
+                out.extend_from_slice(&bytes[..end]);
+                return Some(end);
+            };
+            if i == 2 {
+                id |= (index as u32) << 24
+            } else {
+                first &= index == 0
+            }
+            end += n;
+        }
+        if let Some((cols, rows)) = self.images.get(&id) {
+            if first {
+                out.extend_from_slice(format!("\x1b_Ga=p,i={id},c={cols},r={rows},C=1,q=2;\x1b\\").as_bytes());
+            }
+            out.push(b' ');
+        } else {
+            out.extend_from_slice(&bytes[..end])
+        }
+        Some(end)
+    }
+
+    pub fn output(&mut self, bytes: &[u8], links: Option<&links::Links>) -> Vec<u8> {
+        self.translate(bytes, links)
+    }
+
+    #[cfg(test)]
+    fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
+        self.translate(bytes, None)
+    }
+
+    fn translate(&mut self, bytes: &[u8], links: Option<&links::Links>) -> Vec<u8> {
+        let mut buf = std::mem::take(&mut self.pending);
+        buf.extend_from_slice(bytes);
+        let mut input = buf.as_slice();
+        let mut out = Vec::with_capacity(input.len());
+        while !input.is_empty() {
+            if input.starts_with(b"\x1b_G") {
+                if let Some(i) = input.windows(2).position(|w| w == b"\x1b\\") {
+                    if self.graphics(&input[3..i], &mut out).is_none() {
+                        out.extend_from_slice(&input[..i + 2])
+                    }
+                    input = &input[i + 2..];
+                    continue;
+                }
+                if input.len() < 65536 {
+                    break;
+                }
+            } else if input.starts_with(b"\x1b[") {
+                if let Some(i) = input[2..].iter().position(|b| (0x40..=0x7e).contains(b)) {
+                    if input[i + 2] == b'm' {
+                        self.sgr(&input[2..2 + i])
+                    }
+                    out.extend_from_slice(&input[..i + 3]);
+                    input = &input[i + 3..];
+                    continue;
+                }
+                if input.len() < 256 {
+                    break;
+                }
+            } else if b"\x1b_G".starts_with(input) {
+                break;
+            } else if self.color.is_some() && !self.images.is_empty() {
+                if input.starts_with(CELL) {
+                    let Some(n) = self.cell(input, &mut out) else { break };
+                    input = &input[n..];
+                    continue;
+                }
+                if CELL.starts_with(input) {
+                    break;
+                }
+            }
+            if let Some(links) = links {
+                match input[0] {
+                    b'\n' => {
+                        out.push(b'\n');
+                        if let Ok(text) = std::str::from_utf8(&self.line)
+                            && let Some(url) = links.link(text)
+                        {
+                            out.extend_from_slice(url.as_bytes());
+                        }
+                        self.line.clear();
+                        input = &input[1..];
+                        continue;
+                    }
+                    b'\r' => {}
+                    b if b >= 32 && self.line.len() < 4096 => self.line.push(b),
+                    _ => self.line.clear(),
+                }
+            }
+            out.push(input[0]);
+            input = &input[1..];
+        }
+        self.pending.extend_from_slice(input);
+        out
+    }
+}
+// First 256 entries of the Kitty graphics protocol row/column diacritic table.
+const MARKS: &[u32] = &[
+    0x0305, 0x030D, 0x030E, 0x0310, 0x0312, 0x033D, 0x033E, 0x033F, 0x0346, 0x034A, 0x034B, 0x034C, 0x0350, 0x0351,
+    0x0352, 0x0357, 0x035B, 0x0363, 0x0364, 0x0365, 0x0366, 0x0367, 0x0368, 0x0369, 0x036A, 0x036B, 0x036C, 0x036D,
+    0x036E, 0x036F, 0x0483, 0x0484, 0x0485, 0x0486, 0x0487, 0x0592, 0x0593, 0x0594, 0x0595, 0x0597, 0x0598, 0x0599,
+    0x059C, 0x059D, 0x059E, 0x059F, 0x05A0, 0x05A1, 0x05A8, 0x05A9, 0x05AB, 0x05AC, 0x05AF, 0x05C4, 0x0610, 0x0611,
+    0x0612, 0x0613, 0x0614, 0x0615, 0x0616, 0x0617, 0x0657, 0x0658, 0x0659, 0x065A, 0x065B, 0x065D, 0x065E, 0x06D6,
+    0x06D7, 0x06D8, 0x06D9, 0x06DA, 0x06DB, 0x06DC, 0x06DF, 0x06E0, 0x06E1, 0x06E2, 0x06E4, 0x06E7, 0x06E8, 0x06EB,
+    0x06EC, 0x0730, 0x0732, 0x0733, 0x0735, 0x0736, 0x073A, 0x073D, 0x073F, 0x0740, 0x0741, 0x0743, 0x0745, 0x0747,
+    0x0749, 0x074A, 0x07EB, 0x07EC, 0x07ED, 0x07EE, 0x07EF, 0x07F0, 0x07F1, 0x07F3, 0x0816, 0x0817, 0x0818, 0x0819,
+    0x081B, 0x081C, 0x081D, 0x081E, 0x081F, 0x0820, 0x0821, 0x0822, 0x0823, 0x0825, 0x0826, 0x0827, 0x0829, 0x082A,
+    0x082B, 0x082C, 0x082D, 0x0951, 0x0953, 0x0954, 0x0F82, 0x0F83, 0x0F86, 0x0F87, 0x135D, 0x135E, 0x135F, 0x17DD,
+    0x193A, 0x1A17, 0x1A75, 0x1A76, 0x1A77, 0x1A78, 0x1A79, 0x1A7A, 0x1A7B, 0x1A7C, 0x1B6B, 0x1B6D, 0x1B6E, 0x1B6F,
+    0x1B70, 0x1B71, 0x1B72, 0x1B73, 0x1CD0, 0x1CD1, 0x1CD2, 0x1CDA, 0x1CDB, 0x1CE0, 0x1DC0, 0x1DC1, 0x1DC3, 0x1DC4,
+    0x1DC5, 0x1DC6, 0x1DC7, 0x1DC8, 0x1DC9, 0x1DCB, 0x1DCC, 0x1DD1, 0x1DD2, 0x1DD3, 0x1DD4, 0x1DD5, 0x1DD6, 0x1DD7,
+    0x1DD8, 0x1DD9, 0x1DDA, 0x1DDB, 0x1DDC, 0x1DDD, 0x1DDE, 0x1DDF, 0x1DE0, 0x1DE1, 0x1DE2, 0x1DE3, 0x1DE4, 0x1DE5,
+    0x1DE6, 0x1DFE, 0x20D0, 0x20D1, 0x20D4, 0x20D5, 0x20D6, 0x20D7, 0x20DB, 0x20DC, 0x20E1, 0x20E7, 0x20E9, 0x20F0,
+    0x2CEF, 0x2CF0, 0x2CF1, 0x2DE0, 0x2DE1, 0x2DE2, 0x2DE3, 0x2DE4, 0x2DE5, 0x2DE6, 0x2DE7, 0x2DE8, 0x2DE9, 0x2DEA,
+    0x2DEB, 0x2DEC, 0x2DED, 0x2DEE, 0x2DEF, 0x2DF0, 0x2DF1, 0x2DF2, 0x2DF3, 0x2DF4, 0x2DF5, 0x2DF6, 0x2DF7, 0x2DF8,
+    0x2DF9, 0x2DFA, 0x2DFB, 0x2DFC, 0x2DFD, 0x2DFE, 0x2DFF, 0xA66F, 0xA67C, 0xA67D, 0xA6F0, 0xA6F1, 0xA8E0, 0xA8E1,
+    0xA8E2, 0xA8E3, 0xA8E4, 0xA8E5,
+];

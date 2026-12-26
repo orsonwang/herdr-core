@@ -272,3 +272,46 @@ fn read_frame(r: &mut impl Read) -> (u32, u8, Vec<u8>) {
     r.read_exact(&mut payload).unwrap();
     (channel, kind, payload)
 }
+
+#[test]
+fn mobile_connect_changes_only_its_live_view() {
+    use common::framed::Viewer;
+    let s = Session::new();
+    let config = s.root.join("config/herdr-core");
+    std::fs::create_dir_all(&config).unwrap();
+    std::fs::write(config.join("config.toml"), "mobile_peer = '100.64.1.2'\n").unwrap();
+    let seq = "\x1b_Ga=T,U=1,c=1,r=1,i=1,q=2,f=24,s=1,v=1;/wAA\x1b\\\x1b[38;2;0;0;1m\u{10eeee}\u{305}\u{305}\x1b[0m";
+    let t = run(&s, &["sh", "-c", &format!("read x; printf '%s' '{seq}DONE'; sleep 30")]);
+    let mut desktop = Viewer::attach(&s, &t, 80, 24, json!({}));
+    let mut child = s
+        .cmd()
+        .env("SSH_CONNECTION", "100.64.1.2 4231 100.64.1.3 22")
+        .arg("connect")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    writeln!(input, "{}", json!({"jsonrpc":"2.0","id":1,"method":"hello","params":{"framed":true}})).unwrap();
+    output.read_line(&mut String::new()).unwrap();
+    let req = json!({"jsonrpc":"2.0","id":2,"method":"terminal.attach","params":{"terminal":t,"cols":80,"rows":24}});
+    input.write_all(&wire::encode(0, wire::DATA, req.to_string().as_bytes())).unwrap();
+    let response: Value = serde_json::from_slice(&read_frame(&mut output).2).unwrap();
+    let channel = response["result"]["channel"].as_u64().unwrap() as u32;
+    desktop.typed(b"go\r");
+    desktop.shows("DONE");
+    assert!(desktop.raw.windows(seq.len()).any(|w| w == seq.as_bytes()));
+    let mut got = Vec::new();
+    while !got.windows(4).any(|w| w == b"DONE") {
+        let (ch, kind, data) = read_frame(&mut output);
+        if ch == channel && kind == wire::DATA {
+            got.extend(data)
+        }
+    }
+    let got = String::from_utf8_lossy(&got);
+    assert!(got.contains("a=p,i=1,c=1,r=1,C=1"), "{got:?}");
+    assert!(!got.contains('\u{10eeee}'));
+    drop(input);
+    assert!(child.wait().unwrap().success());
+}

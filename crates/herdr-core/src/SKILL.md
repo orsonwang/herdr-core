@@ -377,3 +377,7 @@ paths start at your current folder. Prefer explicit paths for remote work.
   3 not_found, 7 needs_target, 9 blocked, 10 status_mismatch, 11 finished.
 - Codex must run with `--no-daemon` (including templates), or its commands
   execute outside hc.
+
+## Optional mobile viewers in this fork
+
+A host configured with `mobile_peer` can translate live Kitty images for SSH viewers from that IPv4 address. With `mobile_bind` and `mobile_share` enabled, printing an absolute path directly inside the dedicated export folder on a line can share its contents with that peer for five minutes. Keep private files out of that folder. See `docs/mobile-compat.md` for configuration and limitations.

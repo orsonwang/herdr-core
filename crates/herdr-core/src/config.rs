@@ -8,6 +8,10 @@ use std::time::Duration;
 
 #[derive(Deserialize, Default)]
 pub struct Config {
+    /// SSH source address for mobile display compatibility.
+    pub mobile_peer: Option<std::net::Ipv4Addr>,
+    pub mobile_share: Option<std::path::PathBuf>,
+    pub mobile_bind: Option<std::net::Ipv4Addr>,
     /// Executable and arguments for new shells (default: this machine's shell).
     pub shell: Option<Vec<String>>,
     /// The chord that detaches `hc attach`: `ctrl+<key>`, default `ctrl+\`.

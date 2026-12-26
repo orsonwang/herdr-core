@@ -42,6 +42,7 @@ pub struct Viewer {
     /// An unfinished sequence exceeded continuation tracking; skip its tail.
     pub(crate) recovering: bool,
     answers: crate::relay::Answers,
+    mobile: Option<Box<crate::mobile::Filter>>,
 }
 
 impl Display {
@@ -93,6 +94,7 @@ impl Core {
             display: req.display,
             recovering,
             answers: Default::default(),
+            mobile: conn.mobile.get().map(|_| Box::default()),
         });
         if !req.observe {
             self.apply_size(&mut st, id);
@@ -204,6 +206,9 @@ impl Core {
             } else {
                 &out
             };
+            let converted =
+                v.mobile.as_mut().map(|filter| filter.output(bytes, v.conn.mobile.get().and_then(Option::as_ref)));
+            let bytes = converted.as_ref().unwrap_or(bytes);
             v.conn.with(|ob| {
                 if !ob.data(v.channel, bytes) {
                     behind.push(index);
@@ -217,6 +222,9 @@ impl Core {
             for index in behind {
                 let v = &mut viewers[index];
                 v.recovering = recovering;
+                if let Some(filter) = &mut v.mobile {
+                    filter.reset();
+                }
                 v.conn.with(|ob| {
                     ob.data(v.channel, &paint);
                 });
@@ -448,6 +456,9 @@ impl Core {
             });
             v.repaint_pending = false;
             v.recovering = recovering;
+            if let Some(filter) = &mut v.mobile {
+                filter.reset();
+            }
         }
     }
 

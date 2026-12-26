@@ -1,0 +1,45 @@
+use super::*;
+
+#[test]
+fn only_the_configured_ssh_source_opts_in() {
+    let peer = "100.64.1.2".parse().unwrap();
+    assert!(selected(Some(peer), "100.64.1.2 1234 100.64.1.3 22"));
+    assert!(!selected(None, "100.64.1.2 1234 100.64.1.3 22"));
+    assert!(!selected(Some(peer), "100.64.1.20 1234 100.64.1.3 22"));
+    assert!(!selected(Some(peer), ""));
+}
+
+#[test]
+fn transforms_chunked_upload_and_high_byte_placeholders_at_every_split() {
+    let source = "\x1b_Ga=T,i=16777218,U=1,c=2,r=1,f=100,m=1;AAAA\x1b\\\x1b_Gm=0;BBBB\x1b\\\x1b[38:2:0:0:2m\u{10eeee}\u{305}\u{305}\u{30d}\u{10eeee}\u{305}\u{30d}\u{30d}\r\n";
+    let expected = "\x1b_Ga=t,i=16777218,f=100,m=1;AAAA\x1b\\\x1b_Gm=0;BBBB\x1b\\\x1b[38:2:0:0:2m\x1b_Ga=p,i=16777218,c=2,r=1,C=1,q=2;\x1b\\  \r\n";
+    for n in 1..source.len() {
+        let mut filter = Filter::default();
+        let got: Vec<u8> = source.as_bytes().chunks(n).flat_map(|s| filter.feed(s)).collect();
+        assert_eq!(got, expected.as_bytes(), "chunk size {n}");
+    }
+}
+
+#[test]
+fn separate_placement_and_unrelated_bytes() {
+    let mut filter = Filter::default();
+    let raw = b"\xff\x1b[H\x1b_Ga=T,f=100;AAAA\x1b\\\x1b_Ga=t,i=1;AAAA\x1b\\";
+    assert_eq!(filter.feed(raw), raw);
+    let first = "\x1b_Ga=p,i=1,c=51,r=8,U=1;\x1b\\\x1b[38;2;0;0;1m\u{10eeee}\u{305}\u{305}";
+    assert_eq!(filter.feed(first.as_bytes()), b"\x1b[38;2;0;0;1m\x1b_Ga=p,i=1,c=51,r=8,C=1,q=2;\x1b\\ ");
+}
+
+#[test]
+fn links_only_for_exported_files() {
+    let root = std::path::Path::new("/tmp/reports");
+    assert_eq!(super::links::candidate(root, "see /tmp/reports/a.png"), Some("a.png"));
+    for bad in [
+        "/tmp/reports/../a.png",
+        "/tmp/reports/.env",
+        "/tmp/other/a.pdf",
+        "/tmp/reports/nested/a.txt",
+        "/tmp/reports/a.sh",
+    ] {
+        assert_eq!(super::links::candidate(root, bad), None);
+    }
+}

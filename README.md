@@ -164,6 +164,7 @@ Use `hc connect` to carry the protocol over stdin and stdout, including through 
 
 ## Docs
 
+- [Mobile compatibility in this fork](docs/mobile-compat.md) for selected SSH viewers.
 - [Commands](docs/commands.md): generated from the binary's help.
 - [Machines](docs/machines.md): work across machines.
 - [Templates](docs/templates.md): reusable agent roles.
