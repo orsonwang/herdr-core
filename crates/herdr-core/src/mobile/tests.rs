@@ -44,35 +44,6 @@ fn separate_placement_and_unrelated_bytes() {
 }
 
 #[test]
-fn links_only_for_exported_files() {
-    let names = |text| super::links::names("/tmp/reports", text);
-    assert_eq!(names("see /tmp/reports/a.png"), ["a.png"]);
-    assert_eq!(
-        names("/tmp/reports/報告.docx，/tmp/reports/a (1).pptx and `/tmp/reports/a.xlsx`"),
-        ["報告.docx", "a (1).pptx", "a.xlsx"]
-    );
-    assert_eq!(names("寫到/tmp/reports/v1.2 final.pdf裡面。"), ["v1.2 final.pdf"]);
-    // Below, but not on into the next path.
-    assert_eq!(names("/tmp/reports/v1.2/報告/a.txt:3"), ["v1.2/報告/a.txt"]);
-    assert_eq!(names("/tmp/reports/a.png和/tmp/reports/b/c.pdf"), ["a.png", "b/c.pdf"]);
-    assert_eq!(names("/tmp/reports/x and /tmp/reports/b/c.pdf"), ["b/c.pdf"]);
-    for bad in [
-        "/tmp/reports/../a.png",
-        "/tmp/reports/.env",
-        "/tmp/other/a.pdf",
-        "/tmp/reports/nested/.git/a.txt",
-        "/tmp/reports/nested/../a.txt",
-        "/tmp/reports//a.txt",
-        "/tmp/reports/nested and docs/a.txt",
-        "/tmp/reports/a.sh",
-        "/tmp/reports/a.md.bak",
-        "file:///tmp/reports/a.png",
-    ] {
-        assert!(names(bad).is_empty(), "{bad}");
-    }
-}
-
-#[test]
 fn replay_keeps_complete_inline_chunks_and_forgets_deleted_uploads() {
     let mut cache = Cache::default();
     let mut filter = Filter::default();

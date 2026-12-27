@@ -84,7 +84,7 @@ pub(crate) fn live<'a>(
     let out = filter.output(bytes);
     let out = match (filter.conn.mobile.get(), folders) {
         (Some(Some(links)), Some(folders)) => {
-            filter.stale |= links.split(&mut filter.line, &out) || links.broken(&out, screen);
+            filter.stale |= links::Links::split(&mut filter.line, &out) || links::Links::broken(&out, screen);
             links.embed(out, "", 0, &folders)
         }
         _ => out,

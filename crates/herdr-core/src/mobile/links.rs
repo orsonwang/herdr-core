@@ -9,19 +9,14 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 
-/// A file as a folder and its path below it, reached without following links. With no
-/// folder it is one a program linked to itself, and may be anywhere.
-type Source = (String, String);
-
-/// What a URL opens: the first of `files` that is there.
+/// What a URL opens: the first of these paths that is there.
 struct Ticket {
-    files: Vec<Source>,
+    files: Vec<String>,
     key: String,
 }
 type Tickets = Arc<Mutex<VecDeque<Ticket>>>;
 
 pub(crate) struct Links {
-    roots: Vec<String>,
     addr: SocketAddr,
     tickets: Tickets,
     task: JoinHandle<()>,
@@ -64,25 +59,28 @@ fn file_end(part: &str, text: &str) -> Option<usize> {
     })
 }
 
-/// The exported files whose paths appear in `text`, which may go on right after a path.
-/// Each is named by its path below `root`.
-pub(super) fn names<'a>(root: &str, text: &'a str) -> Vec<&'a str> {
-    let name = |at: usize| {
-        // Part of a longer path or a URL is not this folder.
-        if text[..at].ends_with(|c: char| word(c) || matches!(c, '/' | '.')) {
+/// Where `text` has paths that start with `/` or `~/`. More text may go on right after one.
+fn absolute(text: &str) -> impl Iterator<Item = (usize, usize)> {
+    text.match_indices('/').filter_map(|(slash, _)| {
+        let home = text[..slash].ends_with('~');
+        let start = slash - usize::from(home);
+        // This is the rest of a longer path, a URL or a pattern.
+        if text[..start].ends_with(|c: char| word(c) || "/.~…}>*@)]".contains(c)) {
             return None;
         }
-        let rest = text[at + root.len()..].strip_prefix('/')?;
         let end = |c: char| c.is_control() || matches!(c, '/' | '\\' | ':' | '"' | '\'' | '`' | '<' | '>');
-        let mut from = 0;
+        let mut from = slash + 1;
         loop {
-            let left = &rest[from..];
+            let left = &text[from..];
             let part = &left[..left.find(end).unwrap_or(left.len())];
             if part.is_empty() || part.starts_with('.') {
                 return None;
             }
-            if let Some(len) = file_end(part, left) {
-                return Some(&rest[..from + len]);
+            // Right below `/` are folders. A name there is more likely a command, as in `/review a.md`.
+            if (home || from > slash + 1)
+                && let Some(len) = file_end(part, left)
+            {
+                return Some((start, from + len));
             }
             // Folders may not hold spaces: there, another path begins.
             if part.contains(char::is_whitespace) || !left[part.len()..].starts_with('/') {
@@ -90,18 +88,13 @@ pub(super) fn names<'a>(root: &str, text: &'a str) -> Vec<&'a str> {
             }
             from += part.len() + 1;
         }
-    };
-    text.match_indices(root).filter_map(|(at, _)| name(at)).collect()
+    })
 }
 
-/// Where `text` has paths: those into `dirs`, and relative ones, which hold no spaces.
-fn mentions(dirs: &[(String, &str)], text: &str) -> Vec<(usize, usize)> {
+/// Where `text` has paths: absolute ones, and relative ones, which hold no spaces.
+fn mentions(text: &str) -> Vec<(usize, usize)> {
     let offset = |part: &str| part.as_ptr() as usize - text.as_ptr() as usize;
-    let mut found = Vec::new();
-    for (dir, _) in dirs {
-        let names = names(dir, text).into_iter();
-        found.extend(names.map(|name| (offset(name) - 1 - dir.len(), offset(name) + name.len())));
-    }
+    let mut found: Vec<_> = absolute(text).collect();
     let apart = |c: char| {
         c.is_whitespace() || c.is_control() || "\"'`<>|:*?()[]{}\\,;=@…，。、；：（）「」『』【】《》！？".contains(c)
     };
@@ -114,9 +107,44 @@ fn mentions(dirs: &[(String, &str)], text: &str) -> Vec<(usize, usize)> {
     found
 }
 
+/// The files the path `shown` may mean, best first, to a program that works in `folders`.
+fn files(shown: &str, folders: &[&str]) -> Vec<String> {
+    let home = std::env::var("HOME").unwrap_or_default();
+    // Chinese and Japanese put no space before a path, so it may start after any such letter.
+    let starts = shown.char_indices().filter(|(_, c)| !c.is_ascii()).map(|(at, c)| at + c.len_utf8());
+    let mut files = Vec::new();
+    for start in std::iter::once(0).chain(starts).take(32) {
+        let path = &shown[start..];
+        let (bases, path) = match (path.strip_prefix('/'), path.strip_prefix("~/")) {
+            (Some(path), _) => (&[""][..], path),
+            (_, Some(path)) => (&[home.as_str()][..], path),
+            _ => (folders, path),
+        };
+        // Hidden files are not linked, nor `//host`, a share on another machine.
+        if path.split('/').any(|part| part.is_empty() || part.starts_with('.') && !matches!(part, "." | "..")) {
+            continue;
+        }
+        for base in bases {
+            let mut parts: Vec<_> = base.split('/').collect();
+            for part in path.split('/') {
+                match part {
+                    "." => {}
+                    ".." => drop(parts.pop()),
+                    part => parts.push(part),
+                }
+            }
+            let file = parts.join("/");
+            if !files.contains(&file) {
+                files.push(file);
+            }
+        }
+    }
+    files
+}
+
 /// The paths in `screen` that a program itself broke over rows, as agents do with long ones,
 /// each with the piece on its last row. `screen` is `cols` wide.
-fn wrapped(dirs: &[(String, &str)], screen: &str, cols: usize) -> Vec<(String, String)> {
+fn wrapped(screen: &str, cols: usize) -> Vec<(String, String)> {
     // Close enough to tell a full row from a short one.
     let width = |text: &str| text.chars().map(|c| if c < '\u{1100}' { 1 } else { 2 }).sum::<usize>();
     let rows: Vec<_> = screen.lines().map(str::trim_end).collect();
@@ -130,10 +158,7 @@ fn wrapped(dirs: &[(String, &str)], screen: &str, cols: usize) -> Vec<(String, S
             // A row goes on in the next one if what comes first there had no room left.
             let first = piece.find(['/', ' ']).map_or(piece, |end| &piece[..=end]);
             let used = width(last).saturating_sub(1) % cols.max(1) + 1;
-            if piece.is_empty()
-                || used + width(first) + 2 <= cols
-                || dirs.iter().any(|(dir, _)| piece.starts_with(dir.as_str()))
-            {
+            if piece.is_empty() || used + width(first) + 2 <= cols {
                 break;
             }
             pieces.push(text.len());
@@ -143,8 +168,8 @@ fn wrapped(dirs: &[(String, &str)], screen: &str, cols: usize) -> Vec<(String, S
         if pieces.is_empty() {
             continue;
         }
-        let whole = mentions(dirs, row);
-        for (start, end) in mentions(dirs, &text) {
+        let whole = mentions(row);
+        for (start, end) in mentions(&text) {
             if start >= row.len() || end <= row.len() || whole.iter().any(|(at, _)| *at == start) {
                 continue;
             }
@@ -271,19 +296,13 @@ impl Links {
     pub(crate) async fn start(cfg: crate::config::Config, peer: Ipv4Addr) -> Option<Self> {
         let host = cfg.mobile_bind?;
         let tail = |ip: Ipv4Addr| u32::from(ip) >> 22 == u32::from(Ipv4Addr::new(100, 64, 0, 0)) >> 22;
-        let roots: Vec<_> = cfg
-            .mobile_share
-            .iter()
-            .filter(|root| root.is_absolute() && root.parent().is_some())
-            .filter_map(|root| Some(root.to_str()?.trim_end_matches('/').to_owned()))
-            .collect();
-        if !tail(peer) || !tail(host) || roots.is_empty() {
+        if !tail(peer) || !tail(host) {
             return None;
         }
-        Self::listen(peer, host, roots).await
+        Self::listen(peer, host).await
     }
 
-    async fn listen(peer: Ipv4Addr, host: Ipv4Addr, roots: Vec<String>) -> Option<Self> {
+    async fn listen(peer: Ipv4Addr, host: Ipv4Addr) -> Option<Self> {
         let socket = TcpListener::bind((host, 0)).await.ok()?;
         let addr = socket.local_addr().ok()?;
         let tickets = Tickets::default();
@@ -296,73 +315,23 @@ impl Links {
                 let _ = tokio::time::timeout(Duration::from_secs(20), respond(stream, &shared)).await;
             }
         });
-        Some(Self { roots, addr, tickets, task })
-    }
-
-    /// How a path into a shared folder can begin, and that folder.
-    fn dirs(&self) -> Vec<(String, &str)> {
-        let home = std::env::var("HOME").unwrap_or_default();
-        let short = |root: &str| {
-            let rest = root.strip_prefix(&home).filter(|rest| !home.is_empty() && rest.starts_with('/'))?;
-            Some(format!("~{rest}"))
-        };
-        self.roots
-            .iter()
-            .flat_map(|root| {
-                [Some(root.clone()), short(root)].into_iter().flatten().map(move |dir| (dir, root.as_str()))
-            })
-            .collect()
-    }
-
-    /// The files the path `shown` may mean, best first, to a program that works in `folders`.
-    fn files(&self, shown: &str, folders: &[&str]) -> Vec<Source> {
-        if shown.starts_with(['/', '~']) {
-            let below = |(dir, root): &(String, &str)| {
-                Some((root.to_string(), shown.strip_prefix(dir.as_str())?.strip_prefix('/')?.to_owned()))
-            };
-            return self.dirs().iter().filter_map(below).collect();
-        }
-        // Chinese and Japanese put no space before a path, so it may start after any such letter.
-        let starts = shown.char_indices().filter(|(_, c)| !c.is_ascii()).map(|(at, c)| at + c.len_utf8());
-        let mut files = Vec::new();
-        for start in std::iter::once(0).chain(starts).take(32) {
-            for folder in folders {
-                let mut parts: Vec<_> = folder.split('/').collect();
-                for part in shown[start..].split('/') {
-                    match part {
-                        "." => {}
-                        ".." => drop(parts.pop()),
-                        part => parts.push(part),
-                    }
-                }
-                let path = parts.join("/");
-                files.extend(self.roots.iter().filter_map(|root| {
-                    let name = path.strip_prefix(root.as_str())?.strip_prefix('/')?;
-                    let plain = name.split('/').all(|part| !part.is_empty() && !part.starts_with('.'));
-                    plain.then(|| (root.clone(), name.to_owned()))
-                }));
-            }
-        }
-        let mut seen = std::collections::HashSet::new();
-        files.retain(|file| seen.insert(file.clone()));
-        files
+        Some(Self { addr, tickets, task })
     }
 
     /// Whether `out` goes on with a path that the output before it began, so neither has all of it.
     /// `line` is the last line shown so far.
-    pub(crate) fn split(&self, line: &mut Vec<u8>, out: &[u8]) -> bool {
+    pub(crate) fn split(line: &mut Vec<u8>, out: &[u8]) -> bool {
         let before = String::from_utf8_lossy(line).len();
         line.extend(plain(out));
         let text = String::from_utf8_lossy(line);
-        let split =
-            before > 0 && mentions(&self.dirs(), &text).iter().any(|(start, end)| *start < before && before < *end);
+        let split = before > 0 && mentions(&text).iter().any(|(start, end)| *start < before && before < *end);
         let last = line.iter().rposition(|b| *b == b'\n').map_or(0, |at| at + 1);
         line.drain(..last.max(line.len().saturating_sub(1024)));
         split
     }
 
     /// Whether `out` drew a path that only `screen` shows in one piece: it is broken over rows.
-    pub(crate) fn broken(&self, out: &[u8], screen: &ghostty_vt::Terminal) -> bool {
+    pub(crate) fn broken(out: &[u8], screen: &ghostty_vt::Terminal) -> bool {
         // Most output has no part of a path, and reading the screen takes longer.
         let text = plain(out);
         if !text.iter().any(|b| matches!(b, b'/' | b'.')) {
@@ -371,9 +340,7 @@ impl Links {
         // The program may move the cursor over spaces, or between wide characters.
         let squash = |text: &str| text.split_whitespace().collect::<String>();
         let text = squash(&String::from_utf8_lossy(&text));
-        wrapped(&self.dirs(), &screen.visible_text(), screen.size().0.into())
-            .iter()
-            .any(|(_, piece)| text.contains(&squash(piece)))
+        wrapped(&screen.visible_text(), screen.size().0.into()).iter().any(|(_, piece)| text.contains(&squash(piece)))
     }
 
     /// Draws the program's `own` links to files, as `Terminal::links` gives them, over a repaint,
@@ -395,26 +362,24 @@ impl Links {
         out
     }
 
-    /// Makes the files `out` mentions clickable (OSC 8) and leaves how it looks alone: the paths
-    /// of exported ones, to a program that works in `folders`, and the program's own links to any
-    /// file, which open nothing on the phone.
+    /// Makes the files `out` mentions clickable (OSC 8) and leaves how it looks alone: by their
+    /// paths, to a program that works in `folders`, and by the program's own links to them, which
+    /// open nothing on the phone.
     /// For a repaint, `screen` is its text, where a wrapped path is still whole, and `cols` its width.
     pub(crate) fn embed(&self, out: Vec<u8>, screen: &str, cols: u16, folders: &[&str]) -> Vec<u8> {
         let text = plain(&out);
         let text = String::from_utf8_lossy(&text);
         // What is shown, and the files it may mean.
-        let mut shows: Vec<(String, Vec<Source>)> = Vec::new();
-        let dirs = self.dirs();
-        for (path, piece) in wrapped(&dirs, screen, cols.into()) {
-            let mut files = self.files(&path, folders);
-            if !path.starts_with(['/', '~']) {
-                files.extend(self.files(&piece, folders));
-            }
-            shows.push((path, files));
+        let mut shows: Vec<(String, Vec<String>)> = Vec::new();
+        for (path, piece) in wrapped(screen, cols.into()) {
+            // The last row may also hold a path of its own.
+            let mut found = files(&path, folders);
+            found.extend(files(&piece, folders));
+            shows.push((path, found));
         }
         for text in [&*text, screen] {
-            for (start, end) in mentions(&dirs, text) {
-                shows.push((text[start..end].to_owned(), self.files(&text[start..end], folders)));
+            for (start, end) in mentions(text) {
+                shows.push((text[start..end].to_owned(), files(&text[start..end], folders)));
             }
         }
         let mut seen = std::collections::HashSet::new();
@@ -468,7 +433,7 @@ impl Links {
     }
 
     /// The same files keep their URL for as long as the connection lasts.
-    fn url(&self, files: &[Source]) -> Option<String> {
+    fn url(&self, files: &[String]) -> Option<String> {
         files.first()?;
         let mut tickets = self.tickets.lock().ok()?;
         let key = match tickets.iter().find(|t| t.files == files) {
@@ -487,25 +452,19 @@ impl Links {
 }
 
 /// The files a program's own link to `path` may mean.
-fn linked_files(path: &str) -> Vec<Source> {
+fn linked_files(path: &str) -> Vec<String> {
     let mut paths = vec![path, unplaced(path)];
     paths.dedup();
-    paths.into_iter().filter(|path| mime(path).is_some()).map(|path| (String::new(), path.to_owned())).collect()
+    paths.into_iter().filter(|path| mime(path).is_some()).map(str::to_owned).collect()
 }
 
-fn read((root, name): &Source) -> Option<Vec<u8>> {
+fn read(path: &str) -> Option<Vec<u8>> {
     use std::io::Read;
     const MAX: u64 = 16 << 20;
-    let file = if root.is_empty() {
-        let path = Path::new(name).canonicalize().ok()?;
-        let name = path.file_name()?.to_str()?;
-        mime(name)?; // what a symlink leads to
-        crate::platform::open_export(path.parent()?, name)
-    } else {
-        // Not following links: only what is in the folder itself is shared.
-        crate::platform::open_export(Path::new(root), name)
-    }
-    .ok()?;
+    let path = Path::new(path).canonicalize().ok()?;
+    let name = path.file_name()?.to_str()?;
+    mime(name)?; // what a symlink leads to
+    let file = crate::platform::open_export(path.parent()?, name).ok()?;
     if file.metadata().ok()?.len() > MAX {
         return None;
     }
@@ -534,7 +493,7 @@ async fn respond(mut stream: TcpStream, tickets: &Tickets) -> std::io::Result<()
         .ok()
         .and_then(|ts| ts.iter().find(|t| Some(t.key.as_str()) == key).map(|t| t.files.clone()))
         .unwrap_or_default();
-    let found = tokio::task::spawn_blocking(move || files.into_iter().find_map(|file| Some((read(&file)?, file.1))));
+    let found = tokio::task::spawn_blocking(move || files.into_iter().find_map(|file| Some((read(&file)?, file))));
     if let Ok(Some((data, name))) = found.await
         && let Some(kind) = mime(&name)
     {
@@ -565,6 +524,40 @@ async fn respond(mut stream: TcpStream, tickets: &Tickets) -> std::io::Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_absolute_paths() {
+        let paths = |text: &str| absolute(text).map(|(start, end)| text[start..end].to_owned()).collect::<Vec<_>>();
+        assert_eq!(paths("see /tmp/a.png"), ["/tmp/a.png"]);
+        assert_eq!(
+            paths("/r/報告.docx，/r/a (1).pptx and `~/a b.xlsx`"),
+            ["/r/報告.docx", "/r/a (1).pptx", "~/a b.xlsx"]
+        );
+        assert_eq!(paths("寫到/tmp/v1.2 final.pdf裡面。"), ["/tmp/v1.2 final.pdf"]);
+        // Below, but not on into the next path.
+        assert_eq!(paths("/tmp/v1.2/報告/a.txt:3"), ["/tmp/v1.2/報告/a.txt"]);
+        assert_eq!(paths("/tmp/a.png和/tmp/b/c.pdf"), ["/tmp/a.png", "/tmp/b/c.pdf"]);
+        assert_eq!(paths("/tmp/x and /tmp/b/c.pdf"), ["/tmp/b/c.pdf"]);
+        for bad in [
+            "/tmp/../a.png",
+            "/tmp/.env",
+            "/tmp/.git/a.txt",
+            "/tmp//a.txt",
+            "/tmp/nested and docs/a.txt",
+            "/tmp/a.sh",
+            "/tmp/a.md.bak",
+            "file:///tmp/a.png",
+            "https://host/tmp/a.png",
+            "docs/tmp/a.png",
+            "…/tmp/a.png",
+            "${DIR}/tmp/a.png",
+            "/review the plan in a.md",
+            "this / that.md",
+        ] {
+            assert!(paths(bad).is_empty(), "{bad}");
+        }
+    }
+
     #[tokio::test]
     async fn only_valid_tickets_return_bytes() {
         let dir = crate::test_tmp().join(crate::platform::random_hex());
@@ -572,16 +565,10 @@ mod tests {
         let file = dir.join("example file.png");
         std::fs::write(&file, b"\x89PNG\x00\xff").unwrap();
         let local = Ipv4Addr::LOCALHOST;
-        let links = Links::listen(
-            local,
-            local,
-            vec![dir.to_str().unwrap().into(), dir.with_extension("b").to_str().unwrap().into()],
-        )
-        .await
-        .unwrap();
+        let links = Links::listen(local, local).await.unwrap();
         let root = dir.to_str().unwrap();
         let embed = |out: &str, screen: &str| String::from_utf8(links.embed(out.into(), screen, 80, &[root])).unwrap();
-        let url = links.url(&[(root.into(), "example file.png".into())]).unwrap();
+        let url = links.url(&[format!("{root}/example file.png")]).unwrap();
         let link = |shown: &str| format!("\x1b]8;;{url}\x1b\\{shown}\x1b]8;;\x1b\\");
         let path = format!("{root}/example file.png");
         // The text stays as it was, wherever the path is in it.
@@ -602,9 +589,9 @@ mod tests {
             let out = format!("\x1b[2;3H{path} ");
             for at in 7..out.len() - 1 {
                 let mut line = Vec::new();
-                assert!(!links.split(&mut line, &out.as_bytes()[..at]));
-                assert_eq!(links.split(&mut line, &out.as_bytes()[at..]), whole, "{path} at {at}");
-                assert!(!links.split(&mut line, b"\x1b[H more"));
+                assert!(!Links::split(&mut line, &out.as_bytes()[..at]));
+                assert_eq!(Links::split(&mut line, &out.as_bytes()[at..]), whole, "{path} at {at}");
+                assert!(!Links::split(&mut line, b"\x1b[H more"));
             }
         }
         // An agent breaks a long path itself, at the edge or after a slash, and indents the rest.
@@ -614,7 +601,7 @@ mod tests {
             let cols = 2 + cut as u16;
             let to =
                 |paint: &str, screen: &str| String::from_utf8(links.embed(paint.into(), screen, cols, &[])).unwrap();
-            let url = links.url(&[(root.into(), "deep/report.pdf".into())]).unwrap();
+            let url = links.url(&files(&long, &[]).into_iter().chain(files(b, &[])).collect::<Vec<_>>()).unwrap();
             let rows = format!("{a}\x1b[0m \r\n\x1b[1m  {b}");
             let linked = format!("* \x1b]8;;{url}\x1b\\{rows}\x1b]8;;\x1b\\\r\nend");
             assert_eq!(to(&format!("* {rows}\r\nend"), &format!("* {a}\n  {b}\nend")), linked, "{cut}");
@@ -622,31 +609,32 @@ mod tests {
             let mut screen = ghostty_vt::Terminal::new(cols, 9, 0);
             let live = format!("* {a}\r\x1b[1B\x1b[2C{b}");
             screen.write(live.as_bytes());
-            assert!(links.broken(live.as_bytes(), &screen), "{cut}");
-            assert!(!links.broken(b"\x1b[9Hother/text.", &screen));
+            assert!(Links::broken(live.as_bytes(), &screen), "{cut}");
+            assert!(!Links::broken(b"\x1b[9Hother/text.", &screen));
         }
         // A short row ends there, and a path in the next row is its own.
-        let dirs = links.dirs();
-        assert!(super::wrapped(&dirs, &format!("{root}/deep\nreport.pdf"), 200).is_empty());
-        assert!(super::wrapped(&dirs, &format!("{root}/deep\n{root}/a.pdf"), 1).is_empty());
-        assert!(super::wrapped(&dirs, &format!("{root}/a.pdf\nb.pdf"), 1).is_empty());
+        assert!(super::wrapped(&format!("{root}/deep\nreport.pdf"), 200).is_empty());
+        assert!(super::wrapped(&format!("{root}/a.pdf\nb.pdf"), 1).is_empty());
+        // After a full row it may be either: the link opens the one that is there.
+        assert_eq!(super::wrapped("/x/deep\n/x/a.pdf", 7), [("/x/deep/x/a.pdf".to_owned(), "/x/a.pdf".to_owned())]);
         // Text that wraps between words is not one path.
-        assert!(super::wrapped(&dirs, "see the\nreport.pdf", 7).is_empty());
-        assert_eq!(super::wrapped(&dirs, "see docs/a-\n  b.pdf", 11), [("docs/a-b.pdf".into(), "b.pdf".into())]);
-        // A relative path is one in the folder the program works in, if that is shared.
+        assert!(super::wrapped("see the\nreport.pdf", 7).is_empty());
+        assert_eq!(super::wrapped("see docs/a-\n  b.pdf", 11), [("docs/a-b.pdf".into(), "b.pdf".into())]);
+        // A relative path is one in the folder the program works in.
         let shown = |text: &str| -> Vec<String> {
-            mentions(&dirs, text).into_iter().map(|(start, end)| text[start..end].to_owned()).collect()
+            mentions(text).into_iter().map(|(start, end)| text[start..end].to_owned()).collect()
         };
         assert_eq!(shown("wrote ./docs/a.md:12, `b.pdf` and x.rs"), ["./docs/a.md", "b.pdf"]);
         assert_eq!(shown("已產生報告/a.png和b.pdf。"), ["已產生報告/a.png", "和b.pdf"]);
-        assert!(shown("https://host/a.pdf /etc/a.txt ~/a.txt v1.2 a.pdf.bak").is_empty());
-        let at = format!("{root}/work");
-        let files =
-            |shown: &str| -> Vec<String> { links.files(shown, &[&at]).into_iter().map(|(_, name)| name).collect() };
-        assert_eq!(files("./docs/a.md"), ["work/docs/a.md"]);
-        assert_eq!(files("../a.md"), ["a.md"]);
-        assert_eq!(files("見a.md"), ["work/見a.md", "work/a.md"]);
-        for bad in ["../../a.md", ".git/a.md", "x/../.env/a.md", "../../../../../../../../etc/a.md"] {
+        assert!(shown("https://host/a.pdf v1.2 a.pdf.bak").is_empty());
+        let files = |shown: &str| files(shown, &["/r/.work/a", "/b"]);
+        assert_eq!(files("./docs/a.md"), ["/r/.work/a/docs/a.md", "/b/docs/a.md"]);
+        assert_eq!(files("../a.md"), ["/r/.work/a.md", "/a.md"]);
+        assert_eq!(files("見a.md"), ["/r/.work/a/見a.md", "/b/見a.md", "/r/.work/a/a.md", "/b/a.md"]);
+        assert_eq!(files("見/etc/a.md")[2..], ["/etc/a.md"]);
+        assert_eq!(files("/etc/a.md"), ["/etc/a.md"]);
+        assert_eq!(files("~/a.md"), [format!("{}/a.md", std::env::var("HOME").unwrap_or_default())]);
+        for bad in [".git/a.md", "x/../.env/a.md", "/etc/.x/a.md", "~/.x/a.md", "//host/a.md"] {
             assert!(files(bad).is_empty(), "{bad}");
         }
         // Titles and other links carry paths that are not on screen.
@@ -707,12 +695,10 @@ mod tests {
         {
             std::fs::write(far.join("key"), "secret").unwrap();
             std::os::unix::fs::symlink(far.join("key"), far.join("key.md")).unwrap();
-            assert!(read(&(String::new(), far.join("key.md").to_str().unwrap().into())).is_none());
+            assert!(read(far.join("key.md").to_str().unwrap()).is_none());
         }
-        // As plain text, the same path is not shared.
-        assert_eq!(embed(&format!("{}/a.txt", far.display()), ""), format!("{}/a.txt", far.display()));
         std::fs::remove_dir_all(far).unwrap();
-        // A file in a folder below, and in another shared folder, but nothing outside or hidden.
+        // A path in plain text opens in any folder too, through symlinks, but not a hidden one.
         #[cfg(unix)]
         {
             let other = dir.with_extension("b");
@@ -722,7 +708,6 @@ mod tests {
                 std::fs::write(other.join(name), name).unwrap();
             }
             std::os::unix::fs::symlink(&dir, other.join("link")).unwrap();
-            std::os::unix::fs::symlink(&file, other.join("link.png")).unwrap();
             let open = async |name: &str| {
                 let out = embed(&format!("{}/{name}", other.display()), "");
                 let key = out.split_once("\x1b\\")?.0.rsplit('/').next()?.to_owned();
@@ -731,10 +716,8 @@ mod tests {
             let got = open("docs/v1.2/a.txt").await.unwrap();
             assert!(got.ends_with("docs/v1.2/a.txt") && got.contains("filename*=UTF-8''a.txt\r\n"));
             assert_eq!(open(".git/a.txt").await, None);
-            assert_eq!(open("docs/../.git/a.txt").await, None);
-            for linked in ["link/example file.png", "link.png", "docs/none.txt"] {
-                assert!(open(linked).await.unwrap().starts_with("HTTP/1.1 404"), "{linked}");
-            }
+            assert!(open("link/example file.png").await.unwrap().starts_with("HTTP/1.1 200"));
+            assert!(open("docs/none.txt").await.unwrap().starts_with("HTTP/1.1 404"));
             std::fs::remove_dir_all(other).unwrap();
         }
         std::fs::remove_dir_all(dir).unwrap();
