@@ -32,11 +32,17 @@ pub(crate) async fn join(cfg: crate::config::Config, conn: &Conn, hello: &serde_
     }
 }
 
+/// Where relative paths in a terminal start: the folder its program is in, or was started in.
+pub(crate) fn folders(terminal: &crate::terminals::Terminal) -> [&str; 2] {
+    [terminal.last_cwd.as_ref().unwrap_or(&terminal.cwd), &terminal.cwd]
+}
+
 /// Live output as this viewer needs it, and whether it needs a repaint: it lost an
 /// image, or a path came in pieces.
 pub(crate) fn live<'a>(
     filter: &mut Option<Box<Filter>>,
     screen: &ghostty_vt::Terminal,
+    folders: [&str; 2],
     bytes: &'a [u8],
 ) -> (Cow<'a, [u8]>, bool) {
     let Some(filter) = filter else { return (Cow::Borrowed(bytes), false) };
@@ -44,7 +50,7 @@ pub(crate) fn live<'a>(
     let out = match filter.conn.mobile.get() {
         Some(Some(links)) => {
             filter.stale |= links.split(&mut filter.line, &out) || links.broken(&out, screen);
-            links.embed(out, "", 0, None)
+            links.embed(out, "", 0, &folders, None)
         }
         _ => out,
     };
@@ -57,6 +63,7 @@ pub(crate) fn paint<'a>(
     filter: &mut Option<Box<Filter>>,
     screen: &ghostty_vt::Terminal,
     relay: Option<&crate::relay::Relay>,
+    folders: [&str; 2],
     paint: &'a [u8],
 ) -> Cow<'a, [u8]> {
     let Some(filter) = filter else { return Cow::Borrowed(paint) };
@@ -71,6 +78,7 @@ pub(crate) fn paint<'a>(
             out,
             &screen.visible_text(),
             screen.size().0,
+            &folders,
             relay.iter().flat_map(|relay| &relay.images.labels),
         ),
         _ => out,

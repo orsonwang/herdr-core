@@ -100,9 +100,10 @@ impl Core {
             self.apply_size(&mut st, id);
         }
         let paint = first_paint(&st, id, req.history);
-        let State { viewers, screens, relays, .. } = &mut *st;
+        let State { viewers, screens, relays, reg, .. } = &mut *st;
+        let folders = crate::mobile::folders(&reg.terminals[&id]);
         let v = viewers.get_mut(&id).unwrap().last_mut().unwrap();
-        let paint = crate::mobile::paint(&mut v.mobile, &screens[&id], relays.get(&id), &paint);
+        let paint = crate::mobile::paint(&mut v.mobile, &screens[&id], relays.get(&id), folders, &paint);
         v.repaint_pending = false;
         conn.with(|out| {
             out.open_paused(channel);
@@ -210,7 +211,12 @@ impl Core {
             } else {
                 &out
             };
-            let (bytes, stale) = crate::mobile::live(&mut v.mobile, &st.screens[&id], bytes);
+            let (bytes, stale) = crate::mobile::live(
+                &mut v.mobile,
+                &st.screens[&id],
+                crate::mobile::folders(&st.reg.terminals[&id]),
+                bytes,
+            );
             v.conn.with(|ob| {
                 if !ob.data(v.channel, &bytes) || stale {
                     behind.push(index);
@@ -220,11 +226,12 @@ impl Core {
         if !behind.is_empty() {
             let paint = first_paint(st, id, 0);
             let recovering = st.screens[&id].continuation().is_none();
-            let State { viewers, screens, relays, .. } = &mut *st;
+            let State { viewers, screens, relays, reg, .. } = &mut *st;
+            let folders = crate::mobile::folders(&reg.terminals[&id]);
             let viewers = viewers.get_mut(&id).expect("viewers with queued output");
             for index in behind {
                 let v = &mut viewers[index];
-                let paint = crate::mobile::paint(&mut v.mobile, &screens[&id], relays.get(&id), &paint);
+                let paint = crate::mobile::paint(&mut v.mobile, &screens[&id], relays.get(&id), folders, &paint);
                 v.recovering = recovering;
                 v.conn.with(|ob| {
                     ob.data(v.channel, &paint);
@@ -451,9 +458,10 @@ impl Core {
         }
         let paint = first_paint(st, id, 0);
         let recovering = st.screens[&id].continuation().is_none();
-        let State { viewers, screens, relays, .. } = st;
+        let State { viewers, screens, relays, reg, .. } = st;
+        let folders = crate::mobile::folders(&reg.terminals[&id]);
         for v in viewers.get_mut(&id).into_iter().flatten().filter(|v| ready(v)) {
-            let paint = crate::mobile::paint(&mut v.mobile, &screens[&id], relays.get(&id), &paint);
+            let paint = crate::mobile::paint(&mut v.mobile, &screens[&id], relays.get(&id), folders, &paint);
             v.conn.with(|out| {
                 out.data(v.channel, &paint);
             });
