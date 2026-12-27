@@ -110,7 +110,7 @@ fn escape(bytes: &[u8]) -> Option<usize> {
 }
 
 /// The text `bytes` show. Only a change of color leaves it in one piece.
-fn plain(bytes: &[u8]) -> String {
+fn plain(bytes: &[u8]) -> Vec<u8> {
     let mut text = Vec::with_capacity(bytes.len());
     let mut rest = bytes;
     while let Some(&b) = rest.first() {
@@ -123,7 +123,7 @@ fn plain(bytes: &[u8]) -> String {
         }
         rest = after;
     }
-    String::from_utf8_lossy(&text).into_owned()
+    text
 }
 
 /// The local path a program's own link (OSC 8) opens.
@@ -199,6 +199,31 @@ impl Links {
         Some(Self { root, addr, tickets, task })
     }
 
+    /// How a path into the folder can begin.
+    fn dirs(&self) -> Vec<String> {
+        let Some(root) = self.root.to_str() else { return Vec::new() };
+        let home = std::env::var("HOME").ok().and_then(|home| Some(format!("~{}", root.strip_prefix(&home)?)));
+        [Some(root.to_owned()), home].into_iter().flatten().collect()
+    }
+
+    /// Whether `out` goes on with a path that the output before it began, so neither has all of it.
+    /// `line` is the last line shown so far.
+    pub(crate) fn split(&self, line: &mut Vec<u8>, out: &[u8]) -> bool {
+        let before = String::from_utf8_lossy(line).len();
+        line.extend(plain(out));
+        let text = String::from_utf8_lossy(line);
+        let split = before > 0
+            && self.dirs().iter().any(|dir| {
+                names(dir, &text).into_iter().any(|name| {
+                    let start = name.as_ptr() as usize - text.as_ptr() as usize;
+                    start - 1 - dir.len() < before && before < start + name.len()
+                })
+            });
+        let last = line.iter().rposition(|b| *b == b'\n').map_or(0, |at| at + 1);
+        line.drain(..last.max(line.len().saturating_sub(1024)));
+        split
+    }
+
     /// Makes the exported files `out` mentions clickable (OSC 8) and leaves how it looks alone:
     /// their paths, and links of the program's own, which open nothing on the phone.
     /// For a repaint, `screen` is its text, where a wrapped path is still whole, and
@@ -210,15 +235,15 @@ impl Links {
         labels: impl IntoIterator<Item = &'a (String, String)>,
     ) -> Vec<u8> {
         let Some(root) = self.root.to_str() else { return out };
-        let home = std::env::var("HOME").ok().and_then(|home| Some(format!("~{}", root.strip_prefix(&home)?)));
         let text = plain(&out);
+        let text = String::from_utf8_lossy(&text);
         // What is shown, and the file it opens.
         let mut shows: Vec<(String, String)> = labels
             .into_iter()
             .filter_map(|(label, path)| Some((label.clone(), exported(root, path)?.to_owned())))
             .collect();
-        for dir in [Some(root), home.as_deref()].into_iter().flatten() {
-            let found = names(dir, &text).into_iter().chain(names(dir, screen));
+        for dir in self.dirs() {
+            let found = names(&dir, &text).into_iter().chain(names(&dir, screen));
             shows.extend(found.map(|name| (format!("{dir}/{name}"), name.to_owned())));
         }
         if shows.is_empty() && !out.windows(8).any(|part| part == b";file://") {
@@ -372,6 +397,18 @@ mod tests {
         // Live output has no repaint's text to go by: a sequence ends in a letter, not a word.
         for before in ["\x1b[3;1H", "\x1b[0m", "\x1b[2K\x1b[3G"] {
             assert_eq!(embed(&format!("{before}{path}"), ""), format!("{before}{}", link(&path)));
+        }
+        // One read of the program's output can end inside a path, even inside a character.
+        for (path, whole) in
+            [(path.as_str(), true), (&format!("{root}/報告.pdf"), true), (&format!("{root}/a.exe"), false)]
+        {
+            let out = format!("\x1b[2;3H{path} ");
+            for at in 7..out.len() - 1 {
+                let mut line = Vec::new();
+                assert!(!links.split(&mut line, &out.as_bytes()[..at]));
+                assert_eq!(links.split(&mut line, &out.as_bytes()[at..]), whole, "{path} at {at}");
+                assert!(!links.split(&mut line, b"\x1b[H more"));
+            }
         }
         // Titles and other links carry paths that are not on screen.
         let title = format!("\x1b]0;{path}\x07");

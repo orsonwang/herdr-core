@@ -32,12 +32,16 @@ pub(crate) async fn join(cfg: crate::config::Config, conn: &Conn, hello: &serde_
     }
 }
 
-/// Live output as this viewer needs it, and whether it lost an image that only a repaint brings back.
+/// Live output as this viewer needs it, and whether it needs a repaint: it lost an
+/// image, or a path came in two parts.
 pub(crate) fn live<'a>(filter: &mut Option<Box<Filter>>, bytes: &'a [u8]) -> (Cow<'a, [u8]>, bool) {
     let Some(filter) = filter else { return (Cow::Borrowed(bytes), false) };
     let out = filter.output(bytes);
     let out = match filter.conn.mobile.get() {
-        Some(Some(links)) => links.embed(out, "", None),
+        Some(Some(links)) => {
+            filter.stale |= links.split(&mut filter.line, &out);
+            links.embed(out, "", None)
+        }
         _ => out,
     };
     (Cow::Owned(out), filter.stale)
@@ -76,6 +80,7 @@ pub(crate) struct Filter {
     /// A drawn image is gone from the phone. A program's placeholders outlive a cleared screen
     /// and a new upload of their image; the direct placements made of them do not.
     stale: bool,
+    line: Vec<u8>,
     color: Option<u32>,
     pending: Vec<u8>,
 }
@@ -229,7 +234,12 @@ impl Filter {
                 if input.len() < 256 {
                     break;
                 }
-            } else if b"\x1b_G".starts_with(input) {
+            } else if input.starts_with(b"\x1b]8;") {
+                // A link of the program's own may need another address: it takes all of it.
+                if !input[2..].iter().any(|b| matches!(b, 7 | 0x1b)) && input.len() < 4096 {
+                    break;
+                }
+            } else if b"\x1b_G".starts_with(input) || b"\x1b]8;".starts_with(input) {
                 break;
             } else if self.color.is_some() && !self.images.is_empty() {
                 if input.starts_with(CELL) {
