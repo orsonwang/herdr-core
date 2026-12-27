@@ -140,6 +140,7 @@ impl Links {
 }
 
 fn read(root: &Path, name: &str) -> Option<Vec<u8>> {
+    use std::io::Read;
     const MAX: u64 = 16 << 20;
     let file = root.join(name);
     // Not following links: only what is in the folder itself is shared.
@@ -147,7 +148,10 @@ fn read(root: &Path, name: &str) -> Option<Vec<u8>> {
     if !meta.is_file() || meta.len() > MAX {
         return None;
     }
-    std::fs::read(file).ok()
+    // The file may have been swapped since: the opened handle is checked again.
+    let mut data = vec![];
+    crate::platform::open_export(&file).ok()?.take(MAX + 1).read_to_end(&mut data).ok()?;
+    (data.len() <= MAX as usize).then_some(data)
 }
 
 async fn respond(mut stream: TcpStream, tickets: &Tickets, root: &Path) -> std::io::Result<()> {
