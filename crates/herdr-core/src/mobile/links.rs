@@ -241,7 +241,13 @@ fn file_link(sequence: &[u8]) -> Option<String> {
             b
         });
     }
-    String::from_utf8(path).ok()
+    let path = String::from_utf8(path).ok()?;
+    // Windows would take this for a share on another machine, or a device, and connect to it.
+    if path[1..].starts_with(['/', '\\', '?']) {
+        return None;
+    }
+    // There a path starts with its drive: `/C:/`.
+    if cfg!(windows) && path.get(2..4) == Some(":/") { Some(path[1..].to_owned()) } else { Some(path) }
 }
 
 /// `path` without the place in the file that may follow it: `#L4`, `:4` or `:4:2`.
@@ -674,6 +680,11 @@ mod tests {
         assert_eq!(embed(&local, ""), own("").replace("\x1b]8;id=a;\x07", &format!("\x1b]8;;{trusted}\x1b\\")));
         let elsewhere = own("file://other-machine/etc/example%20file.png");
         assert_eq!(embed(&elsewhere, ""), elsewhere);
+        for remote in
+            ["file:////host/a.md", "file:///%5Chost/a.md", "file:///%5c%5chost/a.md", "file:///%3F%3F/UNC/a.md"]
+        {
+            assert_eq!(file_link(format!("\x1b]8;;{remote}\x07").as_bytes()), None, "{remote}");
+        }
         // A repaint has lost that link, but not where it led.
         let known = labels(local.as_bytes());
         assert_eq!(known, [(label.clone(), path.clone())]);
