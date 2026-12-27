@@ -33,9 +33,13 @@ pub(crate) async fn join(cfg: crate::config::Config, conn: &Conn, hello: &serde_
 }
 
 /// Live output as this viewer needs it.
-pub(crate) fn live<'a>(filter: &mut Option<Box<Filter>>, bytes: &'a [u8]) -> Cow<'a, [u8]> {
+pub(crate) fn live<'a>(
+    filter: &mut Option<Box<Filter>>,
+    relay: Option<&crate::relay::Relay>,
+    bytes: &'a [u8],
+) -> Cow<'a, [u8]> {
     let Some(filter) = filter else { return Cow::Borrowed(bytes) };
-    let out = filter.output(bytes);
+    let out = filter.output(bytes, relay.map(|relay| &relay.images));
     Cow::Owned(match filter.conn.mobile.get() {
         Some(Some(links)) => links.embed(out, "", None),
         _ => out,
@@ -55,7 +59,7 @@ pub(crate) fn paint<'a>(
     if let Some(relay) = relay {
         relay.images.seed(filter);
     }
-    let out = filter.output(paint);
+    let out = filter.output(paint, None);
     let out = match filter.conn.mobile.get() {
         Some(Some(links)) => {
             links.embed(out, &screen.visible_text(), relay.iter().flat_map(|relay| &relay.images.labels))
@@ -191,7 +195,9 @@ impl Filter {
         Some(end)
     }
 
-    fn output(&mut self, bytes: &[u8]) -> Vec<u8> {
+    /// `cache` has the uploads to send again once the screen is cleared: that deletes the
+    /// images of direct placements, while the placeholders a program uses keep theirs.
+    fn output(&mut self, bytes: &[u8], cache: Option<&Cache>) -> Vec<u8> {
         let mut buf = std::mem::take(&mut self.pending);
         buf.extend_from_slice(bytes);
         let mut input = buf.as_slice();
@@ -212,6 +218,11 @@ impl Filter {
                 if let Some(i) = input[2..].iter().position(|b| (0x40..=0x7e).contains(b)) {
                     if input[i + 2] == b'm' {
                         self.sgr(&input[2..2 + i])
+                    }
+                    if input.starts_with(b"\x1b[2J")
+                        && let Some(cache) = cache
+                    {
+                        cache.seed(self);
                     }
                     out.extend_from_slice(&input[..i + 3]);
                     input = &input[i + 3..];
