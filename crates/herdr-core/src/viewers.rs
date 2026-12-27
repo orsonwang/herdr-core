@@ -210,9 +210,9 @@ impl Core {
             } else {
                 &out
             };
-            let bytes = &*crate::mobile::live(&mut v.mobile, st.relays.get(&id), bytes);
+            let (bytes, stale) = crate::mobile::live(&mut v.mobile, bytes);
             v.conn.with(|ob| {
-                if !ob.data(v.channel, bytes) {
+                if !ob.data(v.channel, &bytes) || stale {
                     behind.push(index);
                 }
             });

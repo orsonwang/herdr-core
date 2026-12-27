@@ -22,7 +22,7 @@ Open a live terminal on the phone and run this on the connected host with a smal
 kitten icat --transfer-mode=stream --unicode-placeholder /path/to/test.png
 ```
 
-The filter converts explicit rectangular virtual placements with image ID, columns and rows into direct placements at the first cell. It handles the RGB image ID and optional high byte. On reconnect and other full repaints, the paint reuses complete inline uploads captured by this core. The in-memory cache holds up to 32 completed uploads totaling 2 MiB per live terminal, plus one in-progress transfer of up to 2 MiB. Old uploads, files referenced by path and pixels from before a core restart cannot be recovered. Redraw those images after connecting. Partial scrolling, cropped or overlapping placements, omitted coordinates and multiple placements of one image can differ from desktop rendering.
+The filter converts explicit rectangular virtual placements with image ID, columns and rows into direct placements at the first cell. It handles the RGB image ID and optional high byte. On reconnect and other full repaints, the paint reuses complete inline uploads captured by this core. The in-memory cache holds up to 32 completed uploads totaling 2 MiB per live terminal, plus one in-progress transfer of up to 2 MiB. When a program clears the screen or uploads a drawn image again, as Claude Code does on a resize, the viewer gets a repaint, because direct placements do not survive that. Old uploads, files referenced by path and pixels from before a core restart cannot be recovered. Redraw those images after connecting. Partial scrolling, cropped or overlapping placements, omitted coordinates and multiple placements of one image can differ from desktop rendering.
 
 ## File links
 

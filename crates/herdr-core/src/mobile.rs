@@ -6,7 +6,7 @@ pub(crate) mod links;
 mod tests;
 use crate::wire::Conn;
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 
@@ -32,18 +32,15 @@ pub(crate) async fn join(cfg: crate::config::Config, conn: &Conn, hello: &serde_
     }
 }
 
-/// Live output as this viewer needs it.
-pub(crate) fn live<'a>(
-    filter: &mut Option<Box<Filter>>,
-    relay: Option<&crate::relay::Relay>,
-    bytes: &'a [u8],
-) -> Cow<'a, [u8]> {
-    let Some(filter) = filter else { return Cow::Borrowed(bytes) };
-    let out = filter.output(bytes, relay.map(|relay| &relay.images));
-    Cow::Owned(match filter.conn.mobile.get() {
+/// Live output as this viewer needs it, and whether it lost an image that only a repaint brings back.
+pub(crate) fn live<'a>(filter: &mut Option<Box<Filter>>, bytes: &'a [u8]) -> (Cow<'a, [u8]>, bool) {
+    let Some(filter) = filter else { return (Cow::Borrowed(bytes), false) };
+    let out = filter.output(bytes);
+    let out = match filter.conn.mobile.get() {
         Some(Some(links)) => links.embed(out, "", None),
         _ => out,
-    })
+    };
+    (Cow::Owned(out), filter.stale)
 }
 
 /// A whole-screen paint as this viewer needs it. Every paint that replaces a viewer's
@@ -59,7 +56,8 @@ pub(crate) fn paint<'a>(
     if let Some(relay) = relay {
         relay.images.seed(filter);
     }
-    let out = filter.output(paint, None);
+    let out = filter.output(paint);
+    filter.stale = false;
     let out = match filter.conn.mobile.get() {
         Some(Some(links)) => {
             links.embed(out, &screen.visible_text(), relay.iter().flat_map(|relay| &relay.images.labels))
@@ -74,6 +72,10 @@ pub(crate) struct Filter {
     conn: Arc<Conn>,
     uploads: HashMap<u32, Arc<Vec<u8>>>,
     images: HashMap<u32, (u16, u16)>,
+    drawn: HashSet<u32>,
+    /// A drawn image is gone from the phone. A program's placeholders outlive a cleared screen
+    /// and a new upload of their image; the direct placements made of them do not.
+    stale: bool,
     color: Option<u32>,
     pending: Vec<u8>,
 }
@@ -112,6 +114,7 @@ impl Filter {
         if self.images.len() >= 1024 {
             self.images.clear()
         }
+        self.stale |= self.drawn.contains(&id);
         self.uploads.remove(&id);
         self.images.insert(id, (cols, rows));
         if action == "T" {
@@ -183,6 +186,7 @@ impl Filter {
         }
         if let Some((cols, rows)) = self.images.get(&id) {
             if first {
+                self.drawn.insert(id);
                 if let Some(upload) = self.uploads.remove(&id) {
                     out.extend_from_slice(&upload);
                 }
@@ -195,9 +199,7 @@ impl Filter {
         Some(end)
     }
 
-    /// `cache` has the uploads to send again once the screen is cleared: that deletes the
-    /// images of direct placements, while the placeholders a program uses keep theirs.
-    fn output(&mut self, bytes: &[u8], cache: Option<&Cache>) -> Vec<u8> {
+    fn output(&mut self, bytes: &[u8]) -> Vec<u8> {
         let mut buf = std::mem::take(&mut self.pending);
         buf.extend_from_slice(bytes);
         let mut input = buf.as_slice();
@@ -219,11 +221,7 @@ impl Filter {
                     if input[i + 2] == b'm' {
                         self.sgr(&input[2..2 + i])
                     }
-                    if input.starts_with(b"\x1b[2J")
-                        && let Some(cache) = cache
-                    {
-                        cache.seed(self);
-                    }
+                    self.stale |= input.starts_with(b"\x1b[2J") && !self.drawn.is_empty();
                     out.extend_from_slice(&input[..i + 3]);
                     input = &input[i + 3..];
                     continue;
