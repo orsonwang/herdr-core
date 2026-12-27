@@ -116,6 +116,7 @@ impl<R: AsyncRead + Unpin> AsyncRead for Watched<'_, R> {
 /// A framed connection as the rest of the core sees it: queue frames, wake the writer.
 #[derive(Default)]
 pub struct Conn {
+    /// Set for a mobile viewer, with its file links if they are configured.
     pub(crate) mobile: std::sync::OnceLock<Option<crate::mobile::links::Links>>,
     outbox: std::sync::Mutex<Outbox>,
     pub wake: tokio::sync::Notify,

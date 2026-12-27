@@ -9,7 +9,6 @@ use crate::wire::Conn;
 use ghostty_vt::Rgb;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
@@ -95,15 +94,16 @@ impl Core {
             display: req.display,
             recovering,
             answers: Default::default(),
-            mobile: conn.mobile.get().map(|_| Box::default()),
+            mobile: crate::mobile::Filter::new(conn),
         });
         if !req.observe {
             self.apply_size(&mut st, id);
         }
         let paint = first_paint(&st, id, req.history);
-        let newest = st.viewers[&id].len() - 1;
-        let paint = paint_for(&mut st, id, newest, &paint).into_owned();
-        st.viewers.get_mut(&id).unwrap().last_mut().unwrap().repaint_pending = false;
+        let State { viewers, screens, relays, .. } = &mut *st;
+        let v = viewers.get_mut(&id).unwrap().last_mut().unwrap();
+        let paint = crate::mobile::paint(&mut v.mobile, &screens[&id], relays.get(&id), &paint);
+        v.repaint_pending = false;
         conn.with(|out| {
             out.open_paused(channel);
             if req.observe && req.resize_notifications {
@@ -169,6 +169,7 @@ impl Core {
         let (out, recovered) =
             if recovering { relay.feed_to_ground(screen, bytes) } else { (relay.feed(screen, bytes), None) };
         let win32_input = relay.win32_input.take();
+        relay.images.observe(&out);
         if let Some(watchers) = output_watch.get_mut(&id).filter(|_| !scrolling) {
             watchers.retain(|w| w.send(out.clone()).is_ok());
         }
@@ -197,9 +198,6 @@ impl Core {
             paint.extend_from_slice(&out[at..]);
             paint
         });
-        if let Some(cache) = &mut st.mobile_images {
-            cache.entry(id).or_default().observe(&out);
-        }
         let mut behind = Vec::new();
         for (index, v) in st.viewers.get_mut(&id).into_iter().flatten().enumerate().filter(|_| !scrolling) {
             if v.repaint_pending {
@@ -212,9 +210,7 @@ impl Core {
             } else {
                 &out
             };
-            let converted =
-                v.mobile.as_mut().map(|filter| filter.output(bytes, v.conn.mobile.get().and_then(Option::as_ref)));
-            let bytes = converted.as_ref().unwrap_or(bytes);
+            let bytes = &*crate::mobile::live(&mut v.mobile, bytes);
             v.conn.with(|ob| {
                 if !ob.data(v.channel, bytes) {
                     behind.push(index);
@@ -224,9 +220,11 @@ impl Core {
         if !behind.is_empty() {
             let paint = first_paint(st, id, 0);
             let recovering = st.screens[&id].continuation().is_none();
+            let State { viewers, screens, relays, .. } = &mut *st;
+            let viewers = viewers.get_mut(&id).expect("viewers with queued output");
             for index in behind {
-                let paint = paint_for(st, id, index, &paint);
-                let v = &mut st.viewers.get_mut(&id).expect("viewers with queued output")[index];
+                let v = &mut viewers[index];
+                let paint = crate::mobile::paint(&mut v.mobile, &screens[&id], relays.get(&id), &paint);
                 v.recovering = recovering;
                 v.conn.with(|ob| {
                     ob.data(v.channel, &paint);
@@ -453,12 +451,9 @@ impl Core {
         }
         let paint = first_paint(st, id, 0);
         let recovering = st.screens[&id].continuation().is_none();
-        for index in 0..st.viewers[&id].len() {
-            if !ready(&st.viewers[&id][index]) {
-                continue;
-            }
-            let paint = paint_for(st, id, index, &paint);
-            let v = &mut st.viewers.get_mut(&id).expect("viewers to repaint")[index];
+        let State { viewers, screens, relays, .. } = st;
+        for v in viewers.get_mut(&id).into_iter().flatten().filter(|v| ready(v)) {
+            let paint = crate::mobile::paint(&mut v.mobile, &screens[&id], relays.get(&id), &paint);
             v.conn.with(|out| {
                 out.data(v.channel, &paint);
             });
@@ -519,26 +514,6 @@ pub(crate) fn first_paint(st: &State, id: u32, history: usize) -> Vec<u8> {
         paint.extend(continuation);
     }
     paint
-}
-
-/// A whole-screen paint as this viewer needs it. Every paint that replaces a viewer's
-/// screen goes through here, or a mobile viewer gets placeholders it cannot draw.
-fn paint_for<'a>(st: &mut State, id: u32, index: usize, paint: &'a [u8]) -> Cow<'a, [u8]> {
-    let State { viewers, screens, mobile_images, .. } = st;
-    let v = &mut viewers.get_mut(&id).expect("viewers to paint")[index];
-    let Some(filter) = &mut v.mobile else { return Cow::Borrowed(paint) };
-    filter.reset();
-    if let Some(images) = mobile_images.as_ref().and_then(|m| m.get(&id)) {
-        images.seed(filter);
-    }
-    let mut out = filter.output(paint, None);
-    if let Some(Some(links)) = v.conn.mobile.get()
-        && filter.complete()
-    {
-        let screen = &screens[&id];
-        links.restore(&screen.visible_text(), &screen.screen_rows(), &mut out);
-    }
-    Cow::Owned(out)
 }
 
 fn paint_state(st: &State, id: u32, screen: Vec<u8>) -> Vec<u8> {

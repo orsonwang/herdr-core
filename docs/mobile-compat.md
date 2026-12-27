@@ -12,7 +12,7 @@ mobile_bind = "100.64.1.3"   # computer
 mobile_share = "/home/me/mobile-exports"
 ```
 
-Use only `mobile_peer` for image translation. Omit all three keys for upstream behavior. The SSH process needs the original source in `SSH_CONNECTION`. This matches a device address, so all non-core viewers connecting from that address receive the compatibility stream. A proxy that rewrites the source can prevent a match. Connections from a desktop on a different address keep their original bytes. Relayed terminals on other machines are outside this implementation.
+Use only `mobile_peer` for image translation. Omit all three keys and every viewer gets the original stream (the image cache below is kept either way). The SSH process needs the original source in `SSH_CONNECTION`. This matches a device address, so all non-core viewers connecting from that address receive the compatibility stream. A proxy that rewrites the source can prevent a match. Connections from a desktop on a different address keep their original bytes. Relayed terminals on other machines are outside this implementation.
 
 ## Images
 
@@ -35,7 +35,3 @@ Only direct children are supported. Hidden files, symlinks, subdirectories and f
 ## Verification
 
 Use the Rust version pinned by CI, Zig 0.16.0 and the pinned Ghostty submodule. Run `cargo test --locked -p herdr-core --lib mobile::` and `cargo test --locked -p herdr-core --test m0 mobile_connect`. The second test starts an isolated PTY and compares simultaneous raw desktop and translated SSH viewer streams. No phone credentials or machine-specific paths are required.
-
-### Development verification
-
-On Linux, an isolated v0.1.23-based server and a framed client using a simulated SSH source were tested with a live PTY. An actual `kitten icat --unicode-placeholder --transfer-mode=stream` run emitted one direct placement and no U+10EEEE cells after translation. A connected Android device fetched the temporary URLs over Tailscale. The text and PNG responses matched the original files byte for byte. Firefox on Android also displayed the expected text and PNG using the generated URLs. ADB launched the browser. The installed Android app was tested separately with a live terminal and a 41-column viewport.

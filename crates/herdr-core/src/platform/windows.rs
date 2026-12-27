@@ -700,15 +700,6 @@ pub fn exit_signal(_: &std::process::ExitStatus) -> Option<i32> {
     None
 }
 
-pub(crate) fn open_export(path: &std::path::Path) -> io::Result<File> {
-    use std::os::windows::fs::OpenOptionsExt;
-    let file = File::options().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
-    if !file.metadata()?.is_file() {
-        return Err(io::Error::other("not a regular file"));
-    }
-    Ok(file)
-}
-
 pub fn random_bytes(bytes: &mut [u8]) {
     use windows_sys::Win32::Security::Cryptography::{BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom};
     let status =

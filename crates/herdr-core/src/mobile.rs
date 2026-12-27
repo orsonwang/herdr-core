@@ -4,25 +4,67 @@ pub(crate) use cache::Cache;
 pub(crate) mod links;
 #[cfg(test)]
 mod tests;
+use crate::wire::Conn;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
+use std::sync::Arc;
 
 pub(crate) fn selected(peer: Option<Ipv4Addr>, ssh: &str) -> bool {
     peer.is_some() && ssh.split_whitespace().next().and_then(|s| s.parse().ok()) == peer
 }
 
+/// `hc connect` tells the core which SSH address its viewer came from.
 pub(crate) fn mark(line: &mut Vec<u8>) {
+    let Ok(ssh) = std::env::var("SSH_CONNECTION") else { return };
     let Ok(mut req) = serde_json::from_slice::<serde_json::Value>(line) else { return };
     if req["method"] == "hello" && req["params"]["framed"] == true && req["params"]["core"].is_null() {
-        req["params"]["mobile_compat"] = true.into();
+        req["params"]["mobile_ssh"] = ssh.into();
         *line = req.to_string().into_bytes();
         line.push(b'\n');
     }
 }
 
+/// Makes a connection from the configured phone a mobile one.
+pub(crate) async fn join(cfg: crate::config::Config, conn: &Conn, hello: &serde_json::Value) {
+    if hello["core"].is_null() && selected(cfg.mobile_peer, hello["mobile_ssh"].as_str().unwrap_or_default()) {
+        let _ = conn.mobile.set(links::Links::start(cfg).await);
+    }
+}
+
+/// Live output as this viewer needs it.
+pub(crate) fn live<'a>(filter: &mut Option<Box<Filter>>, bytes: &'a [u8]) -> Cow<'a, [u8]> {
+    let Some(filter) = filter else { return Cow::Borrowed(bytes) };
+    let conn = filter.conn.clone();
+    Cow::Owned(filter.output(bytes, conn.mobile.get().and_then(Option::as_ref)))
+}
+
+/// A whole-screen paint as this viewer needs it. Every paint that replaces a viewer's
+/// screen goes through here, or a mobile viewer gets placeholders it cannot draw.
+pub(crate) fn paint<'a>(
+    filter: &mut Option<Box<Filter>>,
+    screen: &ghostty_vt::Terminal,
+    relay: Option<&crate::relay::Relay>,
+    paint: &'a [u8],
+) -> Cow<'a, [u8]> {
+    let Some(filter) = filter else { return Cow::Borrowed(paint) };
+    **filter = Filter { conn: filter.conn.clone(), ..Default::default() };
+    if let Some(relay) = relay {
+        relay.images.seed(filter);
+    }
+    let mut out = filter.output(paint, None);
+    if let Some(Some(links)) = filter.conn.mobile.get()
+        && filter.pending.is_empty()
+    {
+        links.restore(&screen.visible_text(), &screen.screen_rows(), &mut out);
+    }
+    Cow::Owned(out)
+}
+
 #[derive(Default)]
 pub(crate) struct Filter {
-    uploads: HashMap<u32, std::sync::Arc<Vec<u8>>>,
+    conn: Arc<Conn>,
+    uploads: HashMap<u32, Arc<Vec<u8>>>,
     images: HashMap<u32, (u16, u16)>,
     color: Option<u32>,
     pending: Vec<u8>,
@@ -32,15 +74,9 @@ pub(crate) struct Filter {
 const CELL: &[u8] = "\u{10eeee}".as_bytes();
 
 impl Filter {
-    pub fn complete(&self) -> bool {
-        self.pending.is_empty()
-    }
-    pub fn reset(&mut self) {
-        self.uploads.clear();
-        self.pending.clear();
-        self.line.clear();
-        self.color = None;
-        self.images.clear();
+    /// None for a viewer that is not mobile.
+    pub(crate) fn new(conn: &Arc<Conn>) -> Option<Box<Self>> {
+        conn.mobile.get().map(|_| Box::new(Filter { conn: conn.clone(), ..Default::default() }))
     }
 
     fn graphics(&mut self, data: &[u8], out: &mut Vec<u8>) -> Option<()> {
@@ -152,16 +188,7 @@ impl Filter {
         Some(end)
     }
 
-    pub fn output(&mut self, bytes: &[u8], links: Option<&links::Links>) -> Vec<u8> {
-        self.translate(bytes, links)
-    }
-
-    #[cfg(test)]
-    fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
-        self.translate(bytes, None)
-    }
-
-    fn translate(&mut self, bytes: &[u8], links: Option<&links::Links>) -> Vec<u8> {
+    fn output(&mut self, bytes: &[u8], links: Option<&links::Links>) -> Vec<u8> {
         let mut buf = std::mem::take(&mut self.pending);
         buf.extend_from_slice(bytes);
         let mut input = buf.as_slice();

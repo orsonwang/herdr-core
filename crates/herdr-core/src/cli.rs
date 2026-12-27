@@ -723,12 +723,8 @@ fn connect(paths: &Paths) -> Result<(), RpcError> {
     let mut to_core = stream.try_clone().map_err(|e| RpcError::internal(e.to_string()))?;
     let owed = std::sync::Arc::new(std::sync::Mutex::new(Owed::default()));
     let input = owed.clone();
-    let mobile = crate::mobile::selected(
-        crate::config::load(&paths.config).ok().and_then(|c| c.mobile_peer),
-        &std::env::var("SSH_CONNECTION").unwrap_or_default(),
-    );
     std::thread::spawn(move || {
-        forward(&mut std::io::BufReader::new(&mut *crate::platform::console::stdin()), &mut to_core, &input, mobile);
+        forward(&mut std::io::BufReader::new(&mut *crate::platform::console::stdin()), &mut to_core, &input);
         let mut owed = input.lock().unwrap();
         owed.input_done = true;
         // A pipe can't half-close, so on Windows the core never sees this end:
@@ -771,12 +767,7 @@ struct Owed {
 }
 
 /// Forwards the caller's input, counting the plain-mode lines the core answers.
-fn forward(
-    from: &mut impl std::io::BufRead,
-    to: &mut impl std::io::Write,
-    owed: &std::sync::Mutex<Owed>,
-    mobile: bool,
-) {
+fn forward(from: &mut impl std::io::BufRead, to: &mut impl std::io::Write, owed: &std::sync::Mutex<Owed>) {
     let mut line = Vec::new();
     loop {
         line.clear();
@@ -788,7 +779,7 @@ fn forward(
             line.push(b'\n');
         }
         let (answered, last) = plain_line(&line);
-        if last && mobile {
+        if last {
             crate::mobile::mark(&mut line);
         }
         {
