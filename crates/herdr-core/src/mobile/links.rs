@@ -4,16 +4,14 @@ use std::collections::VecDeque;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 
-const TTL: Duration = Duration::from_secs(300);
 struct Ticket {
     name: String,
     key: String,
-    until: Instant,
 }
 type Tickets = Arc<Mutex<VecDeque<Ticket>>>;
 
@@ -45,25 +43,59 @@ fn mime(name: &str) -> Option<&'static str> {
     }
 }
 
-pub(super) fn candidate<'a>(root: &Path, line: &'a str) -> Option<&'a str> {
-    let (before, tail) = line.split_once(root.to_str()?)?;
-    if before.ends_with(|c: char| c.is_alphanumeric() || matches!(c, '/' | '.' | '_' | '-')) {
+/// The exported files whose paths appear in `text`, which may go on right after a path.
+pub(super) fn names<'a>(root: &str, text: &'a str) -> Vec<&'a str> {
+    let word = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-');
+    let name = |at: usize| {
+        // Part of a longer path or a URL is not this folder.
+        if text[..at].ends_with(|c: char| c.is_alphanumeric() || matches!(c, '/' | '.' | '_' | '-')) {
+            return None;
+        }
+        let rest = text[at + root.len()..].strip_prefix('/')?;
+        let end = |c: char| c.is_control() || matches!(c, '/' | '\\' | ':' | '"' | '\'' | '`' | '<' | '>');
+        let part = &rest[..rest.find(end).unwrap_or(rest.len())];
+        if part.starts_with('.') {
+            return None;
+        }
+        // Names may hold spaces, so a name ends at the first extension that is shared.
+        part.match_indices('.').find_map(|(dot, _)| {
+            let tail = &part[dot + 1..];
+            let len = tail.find(|c| !word(c)).unwrap_or(tail.len());
+            let after = &rest[dot + 1 + len..];
+            let goes_on = after.starts_with('/') || after.strip_prefix('.').is_some_and(|s| s.starts_with(word));
+            let name = &part[..dot + 1 + len];
+            (!goes_on && name.len() <= 255 && mime(name).is_some()).then_some(name)
+        })
+    };
+    text.match_indices(root).filter_map(|(at, _)| name(at)).collect()
+}
+
+/// How much of `bytes` shows `path`, which may change color or wrap on the way.
+fn shown(path: &str, bytes: &[u8]) -> Option<usize> {
+    let mut at = 0;
+    for (i, b) in path.bytes().enumerate() {
+        while i > 0 && bytes.get(at) != Some(&b) {
+            let rest = &bytes[at..];
+            at += if rest.starts_with(b"\r\n") {
+                2
+            } else {
+                let end = rest.strip_prefix(b"\x1b[")?.iter().position(|b| (0x40..=0x7e).contains(b))?;
+                (rest[end + 2] == b'm').then_some(end + 3)?
+            };
+        }
+        (bytes.get(at) == Some(&b)).then_some(())?;
+        at += 1;
+    }
+    Some(at)
+}
+
+/// The length of the OSC, DCS or APC string `bytes` start with. Its text is not on screen.
+fn string(bytes: &[u8]) -> Option<usize> {
+    if !matches!(bytes, [0x1b, b']' | b'P' | b'_' | b'^' | b'X', ..]) {
         return None;
     }
-    let name = tail
-        .strip_prefix('/')?
-        .split(['\r', '\n', '\t', '"', '\'', '`', '<', '>', ')', ']', '：'])
-        .next()?
-        .trim_end_matches([' ', '.', ',', ';', '。']);
-    if name.len() > 255
-        || name.starts_with('.')
-        || name.contains(['/', '\\', ':'])
-        || name.chars().any(char::is_control)
-    {
-        return None;
-    }
-    mime(name)?;
-    Some(name)
+    let end = bytes.iter().skip(2).position(|b| matches!(b, 7 | 0x1b)).map_or(bytes.len(), |at| at + 2);
+    Some(end)
 }
 
 impl Links {
@@ -95,47 +127,54 @@ impl Links {
         Some(Self { root, addr, tickets, task })
     }
 
-    /// Appends links for the last three exported paths in `text` to a paint of `rows`.
-    /// They go just below the content, where a phone showing part of a taller screen
-    /// still sees them, or over the bottom rows of a full screen.
-    pub(crate) fn restore(&self, text: &str, rows: &[String], paint: &mut Vec<u8>) {
-        let limit = rows.len().saturating_sub(1).min(3);
-        let names = text.lines().rev().filter_map(|line| candidate(&self.root, line));
-        let mut urls: Vec<_> = names.filter_map(|name| self.issue(name, true)).take(limit).collect();
-        urls.dedup();
-        urls.reverse();
-        let used = rows.iter().rposition(|r| !r.trim().is_empty()).map_or(0, |last| last + 1);
-        // One blank row stays free: the cursor usually waits there.
-        let above = (used + 1).min(rows.len() - urls.len());
-        for (row, url) in (above + 1..).zip(&urls) {
-            paint.extend_from_slice(format!("\x1b7\x1b[{row};1H\x1b[0m\x1b[2K{}\x1b8", url.trim_end()).as_bytes());
+    /// Makes the exported paths in `out` clickable (OSC 8) and leaves how they look alone.
+    /// `screen` is the text `out` paints, where a wrapped path is still whole.
+    pub(crate) fn embed(&self, out: Vec<u8>, screen: &str) -> Vec<u8> {
+        let Some(root) = self.root.to_str() else { return out };
+        let text = String::from_utf8_lossy(&out);
+        let mut paths: Vec<_> = names(root, &text).into_iter().chain(names(root, screen)).collect();
+        if paths.is_empty() {
+            return out;
         }
+        // The longest first: one name can begin another.
+        paths.sort_unstable_by_key(|name| (std::cmp::Reverse(name.len()), *name));
+        paths.dedup();
+        let paths: Vec<_> = paths.into_iter().map(|name| (format!("{root}/{name}"), name)).collect();
+        let mut linked = Vec::with_capacity(out.len() + 128);
+        let mut rest = out.as_slice();
+        while let Some(&b) = rest.first() {
+            let mut len = string(rest).unwrap_or(1);
+            let hit = paths.iter().filter(|_| b == b'/').find_map(|(path, name)| Some((shown(path, rest)?, name)));
+            if let Some((n, name)) = hit
+                && let Some(url) = self.url(name)
+            {
+                len = n;
+                linked.extend_from_slice(format!("\x1b]8;;{url}\x1b\\").as_bytes());
+                linked.extend_from_slice(&rest[..n]);
+                linked.extend_from_slice(b"\x1b]8;;\x1b\\");
+            } else {
+                linked.extend_from_slice(&rest[..len]);
+            }
+            rest = &rest[len..];
+        }
+        linked
     }
 
-    pub(crate) fn link(&self, line: &str) -> Option<String> {
-        self.issue(candidate(&self.root, line)?, false)
-    }
-
-    fn issue(&self, name: &str, reuse: bool) -> Option<String> {
+    /// A file keeps its URL for as long as the connection lasts.
+    fn url(&self, name: &str) -> Option<String> {
         let mut tickets = self.tickets.lock().ok()?;
-        let now = Instant::now();
-        tickets.retain(|t| t.until > now);
-        if let Some(t) = tickets.iter().find(|t| t.name == name) {
-            return reuse.then(|| format!("http://{}/{}", self.addr, t.key));
-        }
-        if tickets.len() >= 32 {
-            tickets.pop_front();
-        }
-        // Herdr Android stops recognising URLs at a visual line break.
-        let prefix = format!("http://{}/", self.addr);
-        let length = 41usize.saturating_sub(prefix.len()).clamp(12, 16);
-        const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
-        let mut bytes = [0u8; 16];
-        crate::platform::random_bytes(&mut bytes);
-        let key: String = bytes[..length].iter().map(|b| ALPHABET[*b as usize % ALPHABET.len()] as char).collect();
-        let url = format!("{prefix}{key}\r\n");
-        tickets.push_back(Ticket { name: name.into(), key, until: now + TTL });
-        Some(url)
+        let key = match tickets.iter().find(|t| t.name == name) {
+            Some(t) => t.key.clone(),
+            None => {
+                if tickets.len() >= 256 {
+                    tickets.pop_front();
+                }
+                let key = crate::platform::random_hex();
+                tickets.push_back(Ticket { name: name.into(), key: key.clone() });
+                key
+            }
+        };
+        Some(format!("http://{}/{key}", self.addr))
     }
 }
 
@@ -169,9 +208,8 @@ async fn respond(mut stream: TcpStream, tickets: &Tickets, root: &Path) -> std::
     }
     let req = std::str::from_utf8(&buf[..n]).unwrap_or_default();
     let key = req.strip_prefix("GET /").and_then(|s| s.split_once(" HTTP/")).map(|(k, _)| k);
-    let name = tickets.lock().ok().and_then(|ts| {
-        ts.iter().find(|t| Some(t.key.as_str()) == key && t.until > Instant::now()).map(|t| t.name.clone())
-    });
+    let name =
+        tickets.lock().ok().and_then(|ts| ts.iter().find(|t| Some(t.key.as_str()) == key).map(|t| t.name.clone()));
     if let Some(name) = name
         && let Some(kind) = mime(&name)
     {
@@ -206,28 +244,23 @@ mod tests {
         let file = dir.join("example file.png");
         std::fs::write(&file, b"\x89PNG\x00\xff").unwrap();
         let local = Ipv4Addr::LOCALHOST;
-        let mut links = Links::listen(local, local, dir.clone()).await.unwrap();
-        let listener = links.addr;
-        links.addr = "100.100.100.100:65535".parse().unwrap();
-        let display = format!("{}/example file.png", dir.display());
-        let path = display.as_str();
-        let url = links.link(path).unwrap();
-        assert!(links.link(path).is_none());
-        let key = url.trim().rsplit('/').next().unwrap();
-        // Android stops link detection at the first visual line break.
-        assert!(url.trim().len() <= 41);
-        assert!(key.len() >= 12);
-        // A phone may show only the part of a taller screen around the text.
-        let restored = |used: usize| {
-            let mut rows = vec!["  ".to_string(); 41];
-            rows[..used].fill("x ".into());
-            let mut paint = Vec::new();
-            links.restore(path, &rows, &mut paint);
-            String::from_utf8(paint).unwrap()
-        };
-        assert!(restored(5).contains(&format!("\x1b[7;1H\x1b[0m\x1b[2K{}", url.trim())));
-        assert!(restored(41).contains("\x1b[41;1H"));
-        links.addr = listener;
+        let links = Links::listen(local, local, dir.clone()).await.unwrap();
+        let root = dir.to_str().unwrap();
+        let embed = |out: &str, screen: &str| String::from_utf8(links.embed(out.into(), screen)).unwrap();
+        let url = links.url("example file.png").unwrap();
+        let link = |shown: &str| format!("\x1b]8;;{url}\x1b\\{shown}\x1b]8;;\x1b\\");
+        let path = format!("{root}/example file.png");
+        // The text stays as it was, wherever the path is in it.
+        assert_eq!(embed(&format!("見 {path} 和\r\n"), ""), format!("見 {} 和\r\n", link(&path)));
+        assert_eq!(embed("no path", ""), "no path");
+        // A repaint breaks a wrapped path into rows, and colors may change inside it.
+        let (a, b) = path.split_at(root.len() + 4);
+        let wrapped = format!("{a}\x1b[0m\r\n\x1b[34m{b}");
+        assert_eq!(embed(&wrapped, &path), link(&wrapped));
+        // Titles and other links carry paths that are not on screen.
+        let title = format!("\x1b]0;{path}\x07");
+        assert_eq!(embed(&format!("{title}{path}"), ""), format!("{title}{}", link(&path)));
+        let key = url.rsplit('/').next().unwrap();
         async fn fetch(addr: SocketAddr, key: &str) -> Vec<u8> {
             let mut client = TcpStream::connect(addr).await.unwrap();
             client.write_all(format!("GET /{key} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes()).await.unwrap();
@@ -240,8 +273,6 @@ mod tests {
         // The URL has no name, so a download needs one to open in the right app.
         assert!(String::from_utf8_lossy(&got).contains("filename*=UTF-8''example%20file.png\r\n"));
         assert!(fetch(links.addr, "example.png").await.starts_with(b"HTTP/1.1 404"));
-        links.tickets.lock().unwrap()[0].until = Instant::now();
-        assert!(fetch(links.addr, key).await.starts_with(b"HTTP/1.1 404"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

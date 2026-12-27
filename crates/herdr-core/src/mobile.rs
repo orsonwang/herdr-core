@@ -35,8 +35,11 @@ pub(crate) async fn join(cfg: crate::config::Config, conn: &Conn, hello: &serde_
 /// Live output as this viewer needs it.
 pub(crate) fn live<'a>(filter: &mut Option<Box<Filter>>, bytes: &'a [u8]) -> Cow<'a, [u8]> {
     let Some(filter) = filter else { return Cow::Borrowed(bytes) };
-    let conn = filter.conn.clone();
-    Cow::Owned(filter.output(bytes, conn.mobile.get().and_then(Option::as_ref)))
+    let out = filter.output(bytes);
+    Cow::Owned(match filter.conn.mobile.get() {
+        Some(Some(links)) => links.embed(out, ""),
+        _ => out,
+    })
 }
 
 /// A whole-screen paint as this viewer needs it. Every paint that replaces a viewer's
@@ -52,12 +55,11 @@ pub(crate) fn paint<'a>(
     if let Some(relay) = relay {
         relay.images.seed(filter);
     }
-    let mut out = filter.output(paint, None);
-    if let Some(Some(links)) = filter.conn.mobile.get()
-        && filter.pending.is_empty()
-    {
-        links.restore(&screen.visible_text(), &screen.screen_rows(), &mut out);
-    }
+    let out = filter.output(paint);
+    let out = match filter.conn.mobile.get() {
+        Some(Some(links)) => links.embed(out, &screen.visible_text()),
+        _ => out,
+    };
     Cow::Owned(out)
 }
 
@@ -68,7 +70,6 @@ pub(crate) struct Filter {
     images: HashMap<u32, (u16, u16)>,
     color: Option<u32>,
     pending: Vec<u8>,
-    line: Vec<u8>,
 }
 
 const CELL: &[u8] = "\u{10eeee}".as_bytes();
@@ -188,7 +189,7 @@ impl Filter {
         Some(end)
     }
 
-    fn output(&mut self, bytes: &[u8], links: Option<&links::Links>) -> Vec<u8> {
+    fn output(&mut self, bytes: &[u8]) -> Vec<u8> {
         let mut buf = std::mem::take(&mut self.pending);
         buf.extend_from_slice(bytes);
         let mut input = buf.as_slice();
@@ -227,24 +228,6 @@ impl Filter {
                 }
                 if CELL.starts_with(input) {
                     break;
-                }
-            }
-            if let Some(links) = links {
-                match input[0] {
-                    b'\n' => {
-                        out.push(b'\n');
-                        if let Ok(text) = std::str::from_utf8(&self.line)
-                            && let Some(url) = links.link(text)
-                        {
-                            out.extend_from_slice(url.as_bytes());
-                        }
-                        self.line.clear();
-                        input = &input[1..];
-                        continue;
-                    }
-                    b'\r' => {}
-                    b if b >= 32 && self.line.len() < 4096 => self.line.push(b),
-                    _ => self.line.clear(),
                 }
             }
             out.push(input[0]);

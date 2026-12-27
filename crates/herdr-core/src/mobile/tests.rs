@@ -15,7 +15,7 @@ fn transforms_chunked_upload_and_high_byte_placeholders_at_every_split() {
     let expected = "\x1b_Ga=t,i=16777218,f=100,m=1;AAAA\x1b\\\x1b_Gm=0;BBBB\x1b\\\x1b[38:2:0:0:2m\x1b_Ga=p,i=16777218,c=2,r=1,C=1,q=2;\x1b\\  \r\n";
     for n in 1..source.len() {
         let mut filter = Filter::default();
-        let got: Vec<u8> = source.as_bytes().chunks(n).flat_map(|s| filter.output(s, None)).collect();
+        let got: Vec<u8> = source.as_bytes().chunks(n).flat_map(|s| filter.output(s)).collect();
         assert_eq!(got, expected.as_bytes(), "chunk size {n}");
     }
 }
@@ -24,26 +24,30 @@ fn transforms_chunked_upload_and_high_byte_placeholders_at_every_split() {
 fn separate_placement_and_unrelated_bytes() {
     let mut filter = Filter::default();
     let raw = b"\xff\x1b[H\x1b_Ga=T,f=100;AAAA\x1b\\\x1b_Ga=t,i=1;AAAA\x1b\\";
-    assert_eq!(filter.output(raw, None), raw);
+    assert_eq!(filter.output(raw), raw);
     let first = "\x1b_Ga=p,i=1,c=51,r=8,U=1;\x1b\\\x1b[38;2;0;0;1m\u{10eeee}\u{305}\u{305}";
-    assert_eq!(filter.output(first.as_bytes(), None), b"\x1b[38;2;0;0;1m\x1b_Ga=p,i=1,c=51,r=8,C=1,q=2;\x1b\\ ");
+    assert_eq!(filter.output(first.as_bytes()), b"\x1b[38;2;0;0;1m\x1b_Ga=p,i=1,c=51,r=8,C=1,q=2;\x1b\\ ");
 }
 
 #[test]
 fn links_only_for_exported_files() {
-    let root = std::path::Path::new("/tmp/reports");
-    assert_eq!(super::links::candidate(root, "see /tmp/reports/a.png"), Some("a.png"));
-    for office in ["報告.docx", "a.pptx", "a.xlsx"] {
-        assert_eq!(super::links::candidate(root, &format!("/tmp/reports/{office}")), Some(office));
-    }
+    let names = |text| super::links::names("/tmp/reports", text);
+    assert_eq!(names("see /tmp/reports/a.png"), ["a.png"]);
+    assert_eq!(
+        names("/tmp/reports/報告.docx，/tmp/reports/a (1).pptx and `/tmp/reports/a.xlsx`"),
+        ["報告.docx", "a (1).pptx", "a.xlsx"]
+    );
+    assert_eq!(names("寫到 /tmp/reports/v1.2 final.pdf裡面。"), ["v1.2 final.pdf"]);
     for bad in [
         "/tmp/reports/../a.png",
         "/tmp/reports/.env",
         "/tmp/other/a.pdf",
         "/tmp/reports/nested/a.txt",
         "/tmp/reports/a.sh",
+        "/tmp/reports/a.md.bak",
+        "file:///tmp/reports/a.png",
     ] {
-        assert_eq!(super::links::candidate(root, bad), None);
+        assert!(names(bad).is_empty(), "{bad}");
     }
 }
 
@@ -57,11 +61,11 @@ fn replay_keeps_complete_inline_chunks_and_forgets_deleted_uploads() {
     }
     cache.seed(&mut filter);
     let first = "\x1b[38;2;0;0;1m\u{10eeee}\u{305}\u{305}";
-    let output = String::from_utf8(filter.output(first.as_bytes(), None)).unwrap();
+    let output = String::from_utf8(filter.output(first.as_bytes())).unwrap();
     assert!(output.contains("m=1;AAAA") && output.contains("m=0;BBBB") && output.contains("a=p,i=1"));
-    assert!(!String::from_utf8(filter.output(first.as_bytes(), None)).unwrap().contains("AAAA"));
+    assert!(!String::from_utf8(filter.output(first.as_bytes())).unwrap().contains("AAAA"));
     cache.observe(b"\x1b_Ga=d,d=i,i=1;\x1b\\");
     let mut filter = Filter::default();
     cache.seed(&mut filter);
-    assert_eq!(filter.output(first.as_bytes(), None), first.as_bytes());
+    assert_eq!(filter.output(first.as_bytes()), first.as_bytes());
 }
