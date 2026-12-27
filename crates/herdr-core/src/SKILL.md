@@ -380,4 +380,4 @@ paths start at your current folder. Prefer explicit paths for remote work.
 
 ## Optional mobile viewers in this fork
 
-A host configured with `mobile_peer` can translate live Kitty images for SSH viewers from that IPv4 address. With `mobile_bind` and `mobile_share` enabled, printing the absolute path of a file directly inside the dedicated export folder makes that path clickable for that peer, which can then read the file. Keep private files out of that folder. See `docs/mobile-compat.md` for configuration and limitations.
+A host configured with `mobile_peer` can translate live Kitty images for SSH viewers from that IPv4 address. With `mobile_bind` and `mobile_share` enabled, printing the absolute path of a file in a shared folder, or in a folder below it, makes that path clickable for that peer, which can then read the file. Hidden files and folders are never shared; do not print the paths of other private files. See `docs/mobile-compat.md` for configuration and limitations.

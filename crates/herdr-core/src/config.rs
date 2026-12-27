@@ -10,7 +10,9 @@ use std::time::Duration;
 pub struct Config {
     /// SSH source address for mobile display compatibility.
     pub mobile_peer: Option<std::net::Ipv4Addr>,
-    pub mobile_share: Option<std::path::PathBuf>,
+    /// Folders whose files open on the phone: one path, or a list.
+    #[serde(default, deserialize_with = "folders")]
+    pub mobile_share: Vec<std::path::PathBuf>,
     pub mobile_bind: Option<std::net::Ipv4Addr>,
     /// Executable and arguments for new shells (default: this machine's shell).
     pub shell: Option<Vec<String>>,
@@ -39,6 +41,19 @@ pub struct Config {
     /// timeout on top), and to send anything at all before its line is
     /// given up and dialed again (default 30).
     pub machine_timeout: Option<f64>,
+}
+
+fn folders<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<std::path::PathBuf>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Folders {
+        One(std::path::PathBuf),
+        Many(Vec<std::path::PathBuf>),
+    }
+    Ok(match Folders::deserialize(d)? {
+        Folders::One(folder) => vec![folder],
+        Folders::Many(folders) => folders,
+    })
 }
 
 fn seconds<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Duration>, D::Error> {
@@ -143,6 +158,14 @@ mod tests {
                 assert!(toml::from_str::<Config>(&format!("{setting} = {value}")).is_err());
             }
         }
+    }
+
+    #[test]
+    fn mobile_share_is_one_folder_or_a_list() {
+        let shared = |text: &str| toml::from_str::<Config>(text).unwrap().mobile_share;
+        assert_eq!(shared("mobile_share = '/a'"), [std::path::Path::new("/a")]);
+        assert_eq!(shared("mobile_share = ['/a', '/b']"), ["/a", "/b"].map(std::path::PathBuf::from));
+        assert!(shared("").is_empty());
     }
 
     #[test]

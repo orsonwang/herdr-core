@@ -2,7 +2,7 @@
 //! Keep disk access and HTTP off the terminal output path.
 use std::collections::VecDeque;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -10,13 +10,14 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::task::JoinHandle;
 
 struct Ticket {
+    root: String,
     name: String,
     key: String,
 }
 type Tickets = Arc<Mutex<VecDeque<Ticket>>>;
 
 pub(crate) struct Links {
-    root: PathBuf,
+    roots: Vec<String>,
     addr: SocketAddr,
     tickets: Tickets,
     task: JoinHandle<()>,
@@ -44,6 +45,7 @@ fn mime(name: &str) -> Option<&'static str> {
 }
 
 /// The exported files whose paths appear in `text`, which may go on right after a path.
+/// Each is named by its path below `root`.
 pub(super) fn names<'a>(root: &str, text: &'a str) -> Vec<&'a str> {
     let word = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-');
     let name = |at: usize| {
@@ -53,26 +55,32 @@ pub(super) fn names<'a>(root: &str, text: &'a str) -> Vec<&'a str> {
         }
         let rest = text[at + root.len()..].strip_prefix('/')?;
         let end = |c: char| c.is_control() || matches!(c, '/' | '\\' | ':' | '"' | '\'' | '`' | '<' | '>');
-        let part = &rest[..rest.find(end).unwrap_or(rest.len())];
-        if part.starts_with('.') {
-            return None;
+        let mut from = 0;
+        loop {
+            let left = &rest[from..];
+            let part = &left[..left.find(end).unwrap_or(left.len())];
+            if part.is_empty() || part.starts_with('.') {
+                return None;
+            }
+            // Names may hold spaces, so a name ends at the first extension that is shared.
+            let file = part.match_indices('.').find_map(|(dot, _)| {
+                let tail = &part[dot + 1..];
+                let len = dot + 1 + tail.find(|c| !word(c)).unwrap_or(tail.len());
+                let after = &left[len..];
+                let goes_on = after.starts_with('/') || after.strip_prefix('.').is_some_and(|s| s.starts_with(word));
+                (!goes_on && len <= 255 && mime(&part[..len]).is_some()).then_some(len)
+            });
+            if let Some(len) = file {
+                return Some(&rest[..from + len]);
+            }
+            // Folders may not hold spaces: there, another path begins.
+            if part.contains(char::is_whitespace) || !left[part.len()..].starts_with('/') {
+                return None;
+            }
+            from += part.len() + 1;
         }
-        // Names may hold spaces, so a name ends at the first extension that is shared.
-        part.match_indices('.').find_map(|(dot, _)| {
-            let tail = &part[dot + 1..];
-            let len = tail.find(|c| !word(c)).unwrap_or(tail.len());
-            let after = &rest[dot + 1 + len..];
-            let goes_on = after.starts_with('/') || after.strip_prefix('.').is_some_and(|s| s.starts_with(word));
-            let name = &part[..dot + 1 + len];
-            (!goes_on && name.len() <= 255 && mime(name).is_some()).then_some(name)
-        })
     };
     text.match_indices(root).filter_map(|(at, _)| name(at)).collect()
-}
-
-/// The name of the file `path` is, if the folder shares it.
-fn exported<'a>(root: &str, path: &'a str) -> Option<&'a str> {
-    names(root, path).pop().filter(|name| path.len() == root.len() + 1 + name.len())
 }
 
 /// How much of `bytes` shows `path`, which may change color or wrap on the way.
@@ -174,36 +182,56 @@ impl Links {
     pub(crate) async fn start(cfg: crate::config::Config) -> Option<Self> {
         let peer = cfg.mobile_peer?;
         let host = cfg.mobile_bind?;
-        let root = cfg.mobile_share?;
         let tail = |ip: Ipv4Addr| u32::from(ip) >> 22 == u32::from(Ipv4Addr::new(100, 64, 0, 0)) >> 22;
-        if !tail(peer) || !tail(host) || !root.is_absolute() || root.parent().is_none() {
+        let roots: Vec<_> = cfg
+            .mobile_share
+            .iter()
+            .filter(|root| root.is_absolute() && root.parent().is_some())
+            .filter_map(|root| Some(root.to_str()?.trim_end_matches('/').to_owned()))
+            .collect();
+        if !tail(peer) || !tail(host) || roots.is_empty() {
             return None;
         }
-        Self::listen(peer, host, root).await
+        Self::listen(peer, host, roots).await
     }
 
-    async fn listen(peer: Ipv4Addr, host: Ipv4Addr, root: PathBuf) -> Option<Self> {
+    async fn listen(peer: Ipv4Addr, host: Ipv4Addr, roots: Vec<String>) -> Option<Self> {
         let socket = TcpListener::bind((host, 0)).await.ok()?;
         let addr = socket.local_addr().ok()?;
         let tickets = Tickets::default();
         let shared = tickets.clone();
-        let dir = root.clone();
         let task = tokio::spawn(async move {
             while let Ok((stream, remote)) = socket.accept().await {
                 if remote.ip() != peer {
                     continue;
                 }
-                let _ = tokio::time::timeout(Duration::from_secs(20), respond(stream, &shared, &dir)).await;
+                let _ = tokio::time::timeout(Duration::from_secs(20), respond(stream, &shared)).await;
             }
         });
-        Some(Self { root, addr, tickets, task })
+        Some(Self { roots, addr, tickets, task })
     }
 
-    /// How a path into the folder can begin.
-    fn dirs(&self) -> Vec<String> {
-        let Some(root) = self.root.to_str() else { return Vec::new() };
-        let home = std::env::var("HOME").ok().and_then(|home| Some(format!("~{}", root.strip_prefix(&home)?)));
-        [Some(root.to_owned()), home].into_iter().flatten().collect()
+    /// How a path into a shared folder can begin, and that folder.
+    fn dirs(&self) -> Vec<(String, &str)> {
+        let home = std::env::var("HOME").unwrap_or_default();
+        let short = |root: &str| {
+            let rest = root.strip_prefix(&home).filter(|rest| !home.is_empty() && rest.starts_with('/'))?;
+            Some(format!("~{rest}"))
+        };
+        self.roots
+            .iter()
+            .flat_map(|root| {
+                [Some(root.clone()), short(root)].into_iter().flatten().map(move |dir| (dir, root.as_str()))
+            })
+            .collect()
+    }
+
+    /// The URL of the file at `path`, if a folder shares it.
+    fn exported(&self, path: &str) -> Option<String> {
+        self.roots.iter().find_map(|root| {
+            let name = names(root, path).into_iter().find(|name| path.len() == root.len() + 1 + name.len())?;
+            self.url(root, name)
+        })
     }
 
     /// Whether `out` goes on with a path that the output before it began, so neither has all of it.
@@ -213,7 +241,7 @@ impl Links {
         line.extend(plain(out));
         let text = String::from_utf8_lossy(line);
         let split = before > 0
-            && self.dirs().iter().any(|dir| {
+            && self.dirs().iter().any(|(dir, _)| {
                 names(dir, &text).into_iter().any(|name| {
                     let start = name.as_ptr() as usize - text.as_ptr() as usize;
                     start - 1 - dir.len() < before && before < start + name.len()
@@ -234,17 +262,13 @@ impl Links {
         screen: &str,
         labels: impl IntoIterator<Item = &'a (String, String)>,
     ) -> Vec<u8> {
-        let Some(root) = self.root.to_str() else { return out };
         let text = plain(&out);
         let text = String::from_utf8_lossy(&text);
-        // What is shown, and the file it opens.
-        let mut shows: Vec<(String, String)> = labels
-            .into_iter()
-            .filter_map(|(label, path)| Some((label.clone(), exported(root, path)?.to_owned())))
-            .collect();
-        for dir in self.dirs() {
+        // What is shown, and the path of the file it opens.
+        let mut shows: Vec<(String, String)> = labels.into_iter().cloned().collect();
+        for (dir, root) in self.dirs() {
             let found = names(&dir, &text).into_iter().chain(names(&dir, screen));
-            shows.extend(found.map(|name| (format!("{dir}/{name}"), name.to_owned())));
+            shows.extend(found.map(|name| (format!("{dir}/{name}"), format!("{root}/{name}"))));
         }
         if shows.is_empty() && !out.windows(8).any(|part| part == b";file://") {
             return out;
@@ -261,7 +285,7 @@ impl Links {
             if let Some(len) = escape(rest) {
                 let (sequence, after) = rest.split_at(len);
                 let path = file_link(sequence);
-                match path.as_deref().and_then(|path| exported(root, path)).and_then(|name| self.url(name)) {
+                match path.as_deref().and_then(|path| self.exported(path)) {
                     Some(url) => linked.extend_from_slice(format!("\x1b]8;;{url}\x1b\\").as_bytes()),
                     None => linked.extend_from_slice(sequence),
                 }
@@ -277,9 +301,9 @@ impl Links {
                 continue;
             }
             let hit =
-                shows.iter().filter(|_| !inside && before != b'.' && !word(Some(&before))).find_map(|(show, name)| {
+                shows.iter().filter(|_| !inside && before != b'.' && !word(Some(&before))).find_map(|(show, path)| {
                     let len = shown(show, rest).filter(|len| !word(rest.get(*len)))?;
-                    Some((len, self.url(name)?))
+                    Some((len, self.exported(path)?))
                 });
             let len = hit.as_ref().map_or(1, |(len, _)| *len);
             if let Some((_, url)) = &hit {
@@ -296,16 +320,16 @@ impl Links {
     }
 
     /// A file keeps its URL for as long as the connection lasts.
-    fn url(&self, name: &str) -> Option<String> {
+    fn url(&self, root: &str, name: &str) -> Option<String> {
         let mut tickets = self.tickets.lock().ok()?;
-        let key = match tickets.iter().find(|t| t.name == name) {
+        let key = match tickets.iter().find(|t| t.name == name && t.root == root) {
             Some(t) => t.key.clone(),
             None => {
                 if tickets.len() >= 256 {
                     tickets.pop_front();
                 }
                 let key = crate::platform::random_hex();
-                tickets.push_back(Ticket { name: name.into(), key: key.clone() });
+                tickets.push_back(Ticket { root: root.into(), name: name.into(), key: key.clone() });
                 key
             }
         };
@@ -316,19 +340,17 @@ impl Links {
 fn read(root: &Path, name: &str) -> Option<Vec<u8>> {
     use std::io::Read;
     const MAX: u64 = 16 << 20;
-    let file = root.join(name);
     // Not following links: only what is in the folder itself is shared.
-    let meta = file.symlink_metadata().ok()?;
-    if !meta.is_file() || meta.len() > MAX {
+    let file = crate::platform::open_export(root, name).ok()?;
+    if file.metadata().ok()?.len() > MAX {
         return None;
     }
-    // The file may have been swapped since: the opened handle is checked again.
     let mut data = vec![];
-    crate::platform::open_export(&file).ok()?.take(MAX + 1).read_to_end(&mut data).ok()?;
+    file.take(MAX + 1).read_to_end(&mut data).ok()?;
     (data.len() <= MAX as usize).then_some(data)
 }
 
-async fn respond(mut stream: TcpStream, tickets: &Tickets, root: &Path) -> std::io::Result<()> {
+async fn respond(mut stream: TcpStream, tickets: &Tickets) -> std::io::Result<()> {
     let mut buf = [0; 4096];
     let mut n = 0;
     while n < buf.len() {
@@ -343,21 +365,22 @@ async fn respond(mut stream: TcpStream, tickets: &Tickets, root: &Path) -> std::
     }
     let req = std::str::from_utf8(&buf[..n]).unwrap_or_default();
     let key = req.strip_prefix("GET /").and_then(|s| s.split_once(" HTTP/")).map(|(k, _)| k);
-    let name =
-        tickets.lock().ok().and_then(|ts| ts.iter().find(|t| Some(t.key.as_str()) == key).map(|t| t.name.clone()));
-    if let Some(name) = name
+    let file = tickets
+        .lock()
+        .ok()
+        .and_then(|ts| ts.iter().find(|t| Some(t.key.as_str()) == key).map(|t| (t.root.clone(), t.name.clone())));
+    if let Some((root, name)) = file
         && let Some(kind) = mime(&name)
     {
         // RFC 8187, encoding every byte that is not plainly safe in a header.
-        let saved_as: String = name
+        let saved_as: String = name[name.rfind('/').map_or(0, |at| at + 1)..]
             .bytes()
             .map(|b| match b {
                 b'.' | b'-' | b'_' | b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' => char::from(b).to_string(),
                 _ => format!("%{b:02X}"),
             })
             .collect();
-        let dir = root.to_owned();
-        if let Ok(Some(data)) = tokio::task::spawn_blocking(move || read(&dir, &name)).await {
+        if let Ok(Some(data)) = tokio::task::spawn_blocking(move || read(Path::new(&root), &name)).await {
             let headers = format!(
                 "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Disposition: inline; filename*=UTF-8''{saved_as}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n",
                 data.len()
@@ -379,12 +402,18 @@ mod tests {
         let file = dir.join("example file.png");
         std::fs::write(&file, b"\x89PNG\x00\xff").unwrap();
         let local = Ipv4Addr::LOCALHOST;
-        let links = Links::listen(local, local, dir.clone()).await.unwrap();
+        let links = Links::listen(
+            local,
+            local,
+            vec![dir.to_str().unwrap().into(), dir.with_extension("b").to_str().unwrap().into()],
+        )
+        .await
+        .unwrap();
         let root = dir.to_str().unwrap();
         let embed = |out: &str, screen: &str| {
             String::from_utf8(links.embed(out.into(), screen, &labels(out.as_bytes()))).unwrap()
         };
-        let url = links.url("example file.png").unwrap();
+        let url = links.url(root, "example file.png").unwrap();
         let link = |shown: &str| format!("\x1b]8;;{url}\x1b\\{shown}\x1b]8;;\x1b\\");
         let path = format!("{root}/example file.png");
         // The text stays as it was, wherever the path is in it.
@@ -440,6 +469,31 @@ mod tests {
         // The URL has no name, so a download needs one to open in the right app.
         assert!(String::from_utf8_lossy(&got).contains("filename*=UTF-8''example%20file.png\r\n"));
         assert!(fetch(links.addr, "example.png").await.starts_with(b"HTTP/1.1 404"));
+        // A file in a folder below, and in another shared folder, but nothing outside or hidden.
+        #[cfg(unix)]
+        {
+            let other = dir.with_extension("b");
+            std::fs::create_dir_all(other.join("docs/v1.2")).unwrap();
+            std::fs::create_dir_all(other.join(".git")).unwrap();
+            for name in ["docs/v1.2/a.txt", ".git/a.txt"] {
+                std::fs::write(other.join(name), name).unwrap();
+            }
+            std::os::unix::fs::symlink(&dir, other.join("link")).unwrap();
+            std::os::unix::fs::symlink(&file, other.join("link.png")).unwrap();
+            let open = async |name: &str| {
+                let out = embed(&format!("{}/{name}", other.display()), "");
+                let key = out.split_once("\x1b\\")?.0.rsplit('/').next()?.to_owned();
+                Some(String::from_utf8_lossy(&fetch(links.addr, &key).await).into_owned())
+            };
+            let got = open("docs/v1.2/a.txt").await.unwrap();
+            assert!(got.ends_with("docs/v1.2/a.txt") && got.contains("filename*=UTF-8''a.txt\r\n"));
+            assert_eq!(open(".git/a.txt").await, None);
+            assert_eq!(open("docs/../.git/a.txt").await, None);
+            for linked in ["link/example file.png", "link.png", "docs/none.txt"] {
+                assert!(open(linked).await.unwrap().starts_with("HTTP/1.1 404"), "{linked}");
+            }
+            std::fs::remove_dir_all(other).unwrap();
+        }
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

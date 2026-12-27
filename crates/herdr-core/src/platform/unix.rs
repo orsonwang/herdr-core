@@ -628,9 +628,24 @@ impl ExecGroup {
     }
 }
 
-pub(crate) fn open_export(path: &std::path::Path) -> io::Result<File> {
-    use std::os::unix::fs::OpenOptionsExt;
-    let file = File::options().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)?;
+/// Opens a file below `root`. Each folder on the way is opened from the one before it,
+/// so none can be a link out of `root`, or become one meanwhile.
+pub(crate) fn open_export(root: &Path, name: &str) -> io::Result<File> {
+    let mut file = File::open(root)?;
+    let mut parts = name.split('/').peekable();
+    while let Some(part) = parts.next() {
+        if matches!(part, "" | "." | "..") {
+            return Err(io::Error::other("not a plain path"));
+        }
+        let part = std::ffi::CString::new(part)?;
+        let kind = if parts.peek().is_some() { libc::O_DIRECTORY } else { libc::O_NONBLOCK };
+        let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | kind;
+        let fd = unsafe { libc::openat(file.as_raw_fd(), part.as_ptr(), flags) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        file = unsafe { File::from_raw_fd(fd) };
+    }
     if !file.metadata()?.is_file() {
         return Err(io::Error::other("not a regular file"));
     }

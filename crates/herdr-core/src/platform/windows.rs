@@ -700,8 +700,12 @@ pub fn exit_signal(_: &std::process::ExitStatus) -> Option<i32> {
     None
 }
 
-pub(crate) fn open_export(path: &std::path::Path) -> io::Result<File> {
+pub(crate) fn open_export(root: &std::path::Path, name: &str) -> io::Result<File> {
     use std::os::windows::fs::OpenOptionsExt;
+    let path = root.canonicalize()?.join(name);
+    if path.canonicalize()? != path {
+        return Err(io::Error::other("leaves its folder"));
+    }
     let file = File::options().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
     if !file.metadata()?.is_file() {
         return Err(io::Error::other("not a regular file"));
