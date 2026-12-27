@@ -80,6 +80,8 @@ pub(crate) struct Filter {
     /// A drawn image is gone from the phone. A program's placeholders outlive a cleared screen
     /// and a new upload of their image; the direct placements made of them do not.
     stale: bool,
+    /// Placeholders went out as they are: their image was not there yet.
+    unknown: bool,
     line: Vec<u8>,
     color: Option<u32>,
     pending: Vec<u8>,
@@ -119,7 +121,7 @@ impl Filter {
         if self.images.len() >= 1024 {
             self.images.clear()
         }
-        self.stale |= self.drawn.contains(&id);
+        self.stale |= self.unknown || self.drawn.contains(&id);
         self.uploads.remove(&id);
         self.images.insert(id, (cols, rows));
         if action == "T" {
@@ -199,6 +201,7 @@ impl Filter {
             }
             out.push(b' ');
         } else {
+            self.unknown = true;
             out.extend_from_slice(&bytes[..end])
         }
         Some(end)
@@ -251,6 +254,7 @@ impl Filter {
                     break;
                 }
             }
+            self.unknown |= input.starts_with(CELL);
             out.push(input[0]);
             input = &input[1..];
         }

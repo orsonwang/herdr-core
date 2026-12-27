@@ -95,7 +95,6 @@ impl Cache {
             return;
         }
         let mut item = if let Some(id) = id {
-            self.saved.retain(|entry| entry.id != id);
             self.partial = None;
             let mut bytes = format!("\x1b_Ga=t,i={id},q=2").into_bytes();
             for key in ["f=", "s=", "v=", "o=", "S="] {
@@ -122,11 +121,17 @@ impl Cache {
         bytes.extend_from_slice(part);
         bytes.extend_from_slice(END);
         if bytes.len() > LIMIT {
+            self.saved.retain(|entry| entry.id != item.id);
             return;
         }
         if more {
             self.partial = Some(item);
             return;
+        }
+        // A repaint during the upload still has the old image, and the new one its place.
+        if let Some(old) = self.saved.iter().position(|entry| entry.id == item.id) {
+            let old = self.saved.remove(old);
+            item.size = item.size.or(old.and_then(|old| old.size));
         }
         self.saved.push_back(item);
         while self.saved.len() > 32 || self.saved.iter().map(|e| e.bytes.len()).sum::<usize>() > LIMIT {

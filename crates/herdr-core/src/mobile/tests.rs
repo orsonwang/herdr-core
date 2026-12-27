@@ -85,3 +85,24 @@ fn an_image_the_phone_lost_asks_for_a_repaint() {
         assert!(!live(&mut filter, lost).1);
     }
 }
+
+#[test]
+fn an_image_replaced_during_a_repaint_comes_back() {
+    let old = b"\x1b_Ga=t,i=1,f=100;AAAA\x1b\\\x1b_Ga=p,U=1,i=1,c=1,r=1;\x1b\\";
+    let cell = "\x1b[38;2;0;0;1m\u{10eeee}\u{305}\u{305} ".as_bytes();
+    let mut relay = crate::relay::Relay::default();
+    relay.images.observe(old);
+    relay.images.observe(b"\x1b_Ga=t,i=1,f=100,m=1;BBBB\x1b\\");
+    let screen = ghostty_vt::Terminal::new(10, 2, 0);
+    let mut filter = Some(Box::<Filter>::default());
+    let shows = |filter: &mut _, relay: &_, image: &str| {
+        let out = String::from_utf8(paint(filter, &screen, Some(relay), cell).into_owned()).unwrap();
+        out.contains(image) && out.contains("a=p,i=1")
+    };
+    assert!(shows(&mut filter, &relay, "AAAA"));
+    relay.images.observe(b"\x1b_Gm=0;CCCC\x1b\\");
+    assert!(shows(&mut filter, &relay, "CCCC"));
+    // Not even the old one: the placeholders wait for their image.
+    paint(&mut filter, &screen, None, cell);
+    assert!(live(&mut filter, b"\x1b_Ga=p,U=1,i=1,c=1,r=1;\x1b\\").1);
+}
