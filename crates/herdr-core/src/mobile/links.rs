@@ -83,18 +83,73 @@ pub(super) fn names<'a>(root: &str, text: &'a str) -> Vec<&'a str> {
     text.match_indices(root).filter_map(|(at, _)| name(at)).collect()
 }
 
-/// How much of `bytes` shows `path`, which may change color or wrap on the way.
+/// The paths in `screen` that a program itself broke over rows, as agents do with long ones,
+/// each with the piece on its last row. `screen` is `cols` wide.
+fn wrapped(dirs: &[(String, &str)], screen: &str, cols: usize) -> Vec<(String, String)> {
+    // Close enough to tell a full row from a short one.
+    let width = |text: &str| text.chars().map(|c| if c < '\u{1100}' { 1 } else { 2 }).sum::<usize>();
+    let rows: Vec<_> = screen.lines().map(str::trim_end).collect();
+    let mut found = Vec::new();
+    for (at, row) in rows.iter().enumerate() {
+        let mut text = row.to_string();
+        let mut last = *row;
+        let mut pieces = Vec::new();
+        for next in rows[at + 1..].iter().take(8) {
+            let piece = next.trim_start();
+            // A row goes on in the next one if what comes first there had no room left.
+            let first = piece.find(['/', ' ']).map_or(piece, |end| &piece[..=end]);
+            let used = width(last).saturating_sub(1) % cols.max(1) + 1;
+            if piece.is_empty()
+                || used + width(first) + 2 <= cols
+                || dirs.iter().any(|(dir, _)| piece.starts_with(dir.as_str()))
+            {
+                break;
+            }
+            pieces.push(text.len());
+            text.push_str(piece);
+            last = next;
+        }
+        let starts = |text: &str, dir: &str| -> Vec<(usize, usize)> {
+            let start = |name: &str| name.as_ptr() as usize - text.as_ptr() as usize;
+            names(dir, text).into_iter().map(|n| (start(n) - 1 - dir.len(), start(n) + n.len())).collect()
+        };
+        for (dir, _) in dirs.iter().filter(|_| !pieces.is_empty()) {
+            let whole = starts(row, dir);
+            for (start, end) in starts(&text, dir) {
+                if start < row.len() && end > row.len() && !whole.iter().any(|(at, _)| *at == start) {
+                    let piece = pieces.iter().rfind(|at| **at < end).map_or(start, |at| *at);
+                    found.push((text[start..end].to_owned(), text[piece..end].to_owned()));
+                }
+            }
+        }
+    }
+    found
+}
+
+/// How much of `bytes` shows `path`, which may change color or go on in the next row on the way.
 fn shown(path: &str, bytes: &[u8]) -> Option<usize> {
     let mut at = 0;
     for (i, b) in path.bytes().enumerate() {
-        while i > 0 && bytes.get(at) != Some(&b) {
-            let rest = &bytes[at..];
-            at += if rest.starts_with(b"\r\n") {
-                2
-            } else {
-                let end = rest.strip_prefix(b"\x1b[")?.iter().position(|b| (0x40..=0x7e).contains(b))?;
-                (rest[end + 2] == b'm').then_some(end + 3)?
-            };
+        if i > 0 && bytes.get(at) != Some(&b) {
+            let (mut spaces, mut row) = (false, false);
+            loop {
+                let rest = &bytes[at..];
+                if rest.starts_with(b"\r\n") {
+                    row = true;
+                    at += 2;
+                } else if rest.starts_with(b"\x1b[") {
+                    let len = escape(rest)?;
+                    (rest[len - 1] == b'm').then_some(())?;
+                    at += len;
+                } else if rest.first() == Some(&b' ') {
+                    spaces = true;
+                    at += 1;
+                } else {
+                    break;
+                }
+            }
+            // Margins only: a space within a row is not part of the path.
+            (row || !spaces).then_some(())?;
         }
         (bytes.get(at) == Some(&b)).then_some(())?;
         at += 1;
@@ -252,22 +307,43 @@ impl Links {
         split
     }
 
+    /// Whether `out` drew a path that only `screen` shows in one piece: it is broken over rows.
+    pub(crate) fn broken(&self, out: &[u8], screen: &ghostty_vt::Terminal) -> bool {
+        // Most output has no part of a path, and reading the screen takes longer.
+        let text = plain(out);
+        if !text.iter().any(|b| matches!(b, b'/' | b'.')) {
+            return false;
+        }
+        // The program may move the cursor over spaces, or between wide characters.
+        let squash = |text: &str| text.split_whitespace().collect::<String>();
+        let text = squash(&String::from_utf8_lossy(&text));
+        wrapped(&self.dirs(), &screen.visible_text(), screen.size().0.into())
+            .iter()
+            .any(|(_, piece)| text.contains(&squash(piece)))
+    }
+
     /// Makes the exported files `out` mentions clickable (OSC 8) and leaves how it looks alone:
     /// their paths, and links of the program's own, which open nothing on the phone.
-    /// For a repaint, `screen` is its text, where a wrapped path is still whole, and
+    /// For a repaint, `screen` is its text, where a wrapped path is still whole, `cols` its width, and
     /// `labels` are the links it lost.
     pub(crate) fn embed<'a>(
         &self,
         out: Vec<u8>,
         screen: &str,
+        cols: u16,
         labels: impl IntoIterator<Item = &'a (String, String)>,
     ) -> Vec<u8> {
         let text = plain(&out);
         let text = String::from_utf8_lossy(&text);
         // What is shown, and the path of the file it opens.
         let mut shows: Vec<(String, String)> = labels.into_iter().cloned().collect();
-        for (dir, root) in self.dirs() {
-            let found = names(&dir, &text).into_iter().chain(names(&dir, screen));
+        let dirs = self.dirs();
+        for (path, _) in wrapped(&dirs, screen, cols.into()) {
+            let file = dirs.iter().find_map(|(dir, root)| Some(format!("{root}{}", path.strip_prefix(dir.as_str())?)));
+            shows.extend(file.map(|file| (path, file)));
+        }
+        for (dir, root) in &dirs {
+            let found = names(dir, &text).into_iter().chain(names(dir, screen));
             shows.extend(found.map(|name| (format!("{dir}/{name}"), format!("{root}/{name}"))));
         }
         if shows.is_empty() && !out.windows(8).any(|part| part == b";file://") {
@@ -411,7 +487,7 @@ mod tests {
         .unwrap();
         let root = dir.to_str().unwrap();
         let embed = |out: &str, screen: &str| {
-            String::from_utf8(links.embed(out.into(), screen, &labels(out.as_bytes()))).unwrap()
+            String::from_utf8(links.embed(out.into(), screen, 80, &labels(out.as_bytes()))).unwrap()
         };
         let url = links.url(root, "example file.png").unwrap();
         let link = |shown: &str| format!("\x1b]8;;{url}\x1b\\{shown}\x1b]8;;\x1b\\");
@@ -439,6 +515,30 @@ mod tests {
                 assert!(!links.split(&mut line, b"\x1b[H more"));
             }
         }
+        // An agent breaks a long path itself, at the edge or after a slash, and indents the rest.
+        let long = format!("{root}/deep/report.pdf");
+        for cut in [root.len() - 3, root.len() + 1, root.len() + 6, long.len() - 2] {
+            let (a, b) = long.split_at(cut);
+            let cols = 2 + cut as u16;
+            let to = |paint: &str, screen: &str| {
+                String::from_utf8(links.embed(paint.into(), screen, cols, &labels(b""))).unwrap()
+            };
+            let url = links.url(root, "deep/report.pdf").unwrap();
+            let rows = format!("{a}\x1b[0m \r\n\x1b[1m  {b}");
+            let linked = format!("* \x1b]8;;{url}\x1b\\{rows}\x1b]8;;\x1b\\\r\nend");
+            assert_eq!(to(&format!("* {rows}\r\nend"), &format!("* {a}\n  {b}\nend")), linked, "{cut}");
+            // Live output has no rows to see: it asks for a repaint, whatever moves the cursor.
+            let mut screen = ghostty_vt::Terminal::new(cols, 9, 0);
+            let live = format!("* {a}\r\x1b[1B\x1b[2C{b}");
+            screen.write(live.as_bytes());
+            assert!(links.broken(live.as_bytes(), &screen), "{cut}");
+            assert!(!links.broken(b"\x1b[9Hother/text.", &screen));
+        }
+        // A short row ends there, and a path in the next row is its own.
+        let dirs = links.dirs();
+        assert!(super::wrapped(&dirs, &format!("{root}/deep\nreport.pdf"), 200).is_empty());
+        assert!(super::wrapped(&dirs, &format!("{root}/deep\n{root}/a.pdf"), 1).is_empty());
+        assert!(super::wrapped(&dirs, &format!("{root}/a.pdf\nb.pdf"), 1).is_empty());
         // Titles and other links carry paths that are not on screen.
         let title = format!("\x1b]0;{path}\x07");
         assert_eq!(embed(&format!("{title}{path}"), ""), format!("{title}{}", link(&path)));
@@ -453,7 +553,7 @@ mod tests {
         // A repaint has lost that link, but not where it led.
         let known = labels(local.as_bytes());
         assert_eq!(known, [(label.clone(), path.clone())]);
-        let repaint = |out: &str| String::from_utf8(links.embed(out.into(), "", &known)).unwrap();
+        let repaint = |out: &str| String::from_utf8(links.embed(out.into(), "", 80, &known)).unwrap();
         assert_eq!(repaint(&format!("\x1b[2H{label}\r\n")), format!("\x1b[2H{}\r\n", link(&label)));
         assert_eq!(repaint(&format!("other/{label}")), format!("other/{label}"));
         let key = url.rsplit('/').next().unwrap();

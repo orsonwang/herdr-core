@@ -81,15 +81,16 @@ fn replay_keeps_complete_inline_chunks_and_forgets_deleted_uploads() {
 fn an_image_the_phone_lost_asks_for_a_repaint() {
     let place = b"\x1b_Ga=p,U=1,i=1,c=1,r=1;\x1b\\";
     let cell = "\x1b[38;2;0;0;1m\u{10eeee}\u{305}\u{305}".as_bytes();
+    let screen = ghostty_vt::Terminal::new(10, 2, 0);
     for lost in [&b"\x1b[2J"[..], place] {
         let mut filter = Some(Box::<Filter>::default());
         for harmless in [&place[..], b"\x1b[2J", cell, b"\x1b[K text", cell] {
-            assert!(!live(&mut filter, harmless).1);
+            assert!(!live(&mut filter, &screen, harmless).1);
         }
-        assert!(live(&mut filter, lost).1);
+        assert!(live(&mut filter, &screen, lost).1);
         // The repaint starts over.
-        paint(&mut filter, &ghostty_vt::Terminal::new(10, 2, 0), None, b"\x1b[2J");
-        assert!(!live(&mut filter, lost).1);
+        paint(&mut filter, &screen, None, b"\x1b[2J");
+        assert!(!live(&mut filter, &screen, lost).1);
     }
 }
 
@@ -111,5 +112,5 @@ fn an_image_replaced_during_a_repaint_comes_back() {
     assert!(shows(&mut filter, &relay, "CCCC"));
     // Not even the old one: the placeholders wait for their image.
     paint(&mut filter, &screen, None, cell);
-    assert!(live(&mut filter, b"\x1b_Ga=p,U=1,i=1,c=1,r=1;\x1b\\").1);
+    assert!(live(&mut filter, &screen, b"\x1b_Ga=p,U=1,i=1,c=1,r=1;\x1b\\").1);
 }

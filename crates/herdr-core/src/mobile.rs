@@ -33,14 +33,18 @@ pub(crate) async fn join(cfg: crate::config::Config, conn: &Conn, hello: &serde_
 }
 
 /// Live output as this viewer needs it, and whether it needs a repaint: it lost an
-/// image, or a path came in two parts.
-pub(crate) fn live<'a>(filter: &mut Option<Box<Filter>>, bytes: &'a [u8]) -> (Cow<'a, [u8]>, bool) {
+/// image, or a path came in pieces.
+pub(crate) fn live<'a>(
+    filter: &mut Option<Box<Filter>>,
+    screen: &ghostty_vt::Terminal,
+    bytes: &'a [u8],
+) -> (Cow<'a, [u8]>, bool) {
     let Some(filter) = filter else { return (Cow::Borrowed(bytes), false) };
     let out = filter.output(bytes);
     let out = match filter.conn.mobile.get() {
         Some(Some(links)) => {
-            filter.stale |= links.split(&mut filter.line, &out);
-            links.embed(out, "", None)
+            filter.stale |= links.split(&mut filter.line, &out) || links.broken(&out, screen);
+            links.embed(out, "", 0, None)
         }
         _ => out,
     };
@@ -63,9 +67,12 @@ pub(crate) fn paint<'a>(
     let out = filter.output(paint);
     filter.stale = false;
     let out = match filter.conn.mobile.get() {
-        Some(Some(links)) => {
-            links.embed(out, &screen.visible_text(), relay.iter().flat_map(|relay| &relay.images.labels))
-        }
+        Some(Some(links)) => links.embed(
+            out,
+            &screen.visible_text(),
+            screen.size().0,
+            relay.iter().flat_map(|relay| &relay.images.labels),
+        ),
         _ => out,
     };
     Cow::Owned(out)

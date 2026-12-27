@@ -210,7 +210,7 @@ impl Core {
             } else {
                 &out
             };
-            let (bytes, stale) = crate::mobile::live(&mut v.mobile, bytes);
+            let (bytes, stale) = crate::mobile::live(&mut v.mobile, &st.screens[&id], bytes);
             v.conn.with(|ob| {
                 if !ob.data(v.channel, &bytes) || stale {
                     behind.push(index);
