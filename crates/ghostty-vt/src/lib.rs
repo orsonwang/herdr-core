@@ -208,6 +208,7 @@ mod ffi {
         pub fn ghostty_color_scheme_report_encode(scheme: i32, buf: *mut u8, cap: usize, len: *mut usize) -> i32;
         pub fn ghostty_terminal_resize(t: Terminal, cols: u16, rows: u16, cw: u32, ch: u32) -> i32;
         pub fn ghostty_terminal_grid_ref(t: Terminal, point: Point, out: *mut GridRef) -> i32;
+        pub fn ghostty_grid_ref_hyperlink_uri(r: *const GridRef, buf: *mut u8, cap: usize, len: *mut usize) -> i32;
         pub fn ghostty_formatter_terminal_new(
             alloc: *const c_void,
             out: *mut Formatter,
@@ -644,6 +645,43 @@ impl Terminal {
     /// The active screen and its scrollback as plain text, soft wraps joined.
     pub fn plain_text(&self) -> String {
         String::from_utf8_lossy(&self.format(ffi::FORMAT_PLAIN, None, false)).into_owned()
+    }
+
+    /// The visible text with a hyperlink (OSC 8), which `paint` leaves out: for each piece in a row,
+    /// its URI and the bytes that draw it again in its place.
+    pub fn links(&self) -> Vec<(String, Vec<u8>)> {
+        let (cols, rows) = self.size();
+        let mut found = Vec::new();
+        for y in 0..rows {
+            let mut x = 0;
+            while x < cols {
+                let start = x;
+                let uri = self.link_at(x, y);
+                x += 1;
+                while x < cols && uri.is_some() && self.link_at(x, y) == uri {
+                    x += 1;
+                }
+                if let Some(uri) = uri
+                    && let Some(sel) = self.select(ffi::POINT_ACTIVE, (start, y.into()), (x - 1, y.into()))
+                {
+                    let mut draw = format!("\x1b[{};{}H\x1b[0m", y + 1, start + 1).into_bytes();
+                    draw.extend(self.format(ffi::FORMAT_VT, Some(&sel), false));
+                    found.push((uri, draw));
+                }
+            }
+        }
+        found
+    }
+
+    fn link_at(&self, x: u16, y: u16) -> Option<String> {
+        let cell = self.grid_ref(ffi::POINT_ACTIVE, x, y.into())?;
+        let mut len = 0;
+        // Without a buffer this only fails if there is a link, and says how long it is.
+        unsafe { ffi::ghostty_grid_ref_hyperlink_uri(&cell, ptr::null_mut(), 0, &mut len) };
+        let mut uri = vec![0; len];
+        let done = len > 0
+            && unsafe { ffi::ghostty_grid_ref_hyperlink_uri(&cell, uri.as_mut_ptr(), len, &mut len) } == ffi::SUCCESS;
+        done.then(|| String::from_utf8(uri).ok()).flatten()
     }
 
     fn grid_ref(&self, tag: i32, x: u16, y: u32) -> Option<ffi::GridRef> {

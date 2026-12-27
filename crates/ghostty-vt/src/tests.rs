@@ -300,3 +300,16 @@ fn a_replay_of_a_full_screen_program_keeps_what_it_hid_then_its_last_frame() {
         "{text:?}"
     );
 }
+
+#[test]
+fn links_draw_again_what_a_paint_leaves_out() {
+    let mut t = Terminal::new(12, 3, 0);
+    t.write("a \x1b]8;;file:///x\x1b\\\x1b[1m報告 ok\x1b]8;;\x1b\\\x1b[0m\r\nplain\x1b]8;;file:///y\x1b\\z".as_bytes());
+    let links = t.links();
+    assert_eq!(links.iter().map(|(uri, _)| uri.as_str()).collect::<Vec<_>>(), ["file:///x", "file:///y"]);
+    let mut again = Terminal::new(12, 3, 0);
+    again.write(&links[0].1);
+    assert_eq!(again.visible_text().trim_end(), "  報告 ok");
+    assert!(links[0].1.windows(4).any(|part| part == b"\x1b[1m"));
+    assert!(links[1].1.starts_with(b"\x1b[2;6H"));
+}

@@ -221,10 +221,15 @@ fn plain(bytes: &[u8]) -> Vec<u8> {
     text
 }
 
-/// The local path a program's own link (OSC 8) opens.
-fn file_link(sequence: &[u8]) -> Option<String> {
+/// The URI of a program's own link (OSC 8), which is empty where the link ends.
+fn link_uri(sequence: &[u8]) -> Option<&str> {
     let text = std::str::from_utf8(sequence.strip_prefix(b"\x1b]8;")?).ok()?;
-    let uri = text.trim_end_matches(['\x07', '\x1b', '\\']).split_once(';')?.1.strip_prefix("file://")?;
+    Some(text.trim_end_matches(['\x07', '\x1b', '\\']).split_once(';')?.1)
+}
+
+/// The local path `uri` opens.
+fn file_link(uri: &str) -> Option<String> {
+    let uri = uri.strip_prefix("file://")?;
     let (host, path) = uri.split_at(uri.find('/')?);
     let this = crate::platform::hostname();
     // A program on another machine links to that machine's files.
@@ -260,33 +265,6 @@ fn unplaced(path: &str) -> &str {
         path = rest;
     }
     path
-}
-
-/// The programs' own links to files in `bytes`: the text shown, which ends the path or shortens
-/// it with an ellipsis, and the path. A repaint has only the text.
-pub(super) fn labels(bytes: &[u8]) -> Vec<(String, String)> {
-    let mut found = Vec::new();
-    let mut open: Option<(Vec<u8>, String)> = None;
-    let mut rest = bytes;
-    while !rest.is_empty() {
-        let len = escape(rest).unwrap_or(1);
-        if rest.starts_with(b"\x1b]8;") {
-            if let Some((label, path)) = open.take()
-                && let Ok(label) = String::from_utf8(label)
-                && label.contains('.')
-                && unplaced(&path).ends_with(unplaced(label.rsplit('…').next().unwrap_or_default()))
-            {
-                found.push((label, path));
-            }
-            open = file_link(&rest[..len]).map(|path| (Vec::new(), path));
-        } else if rest[0] != 0x1b
-            && let Some((label, _)) = &mut open
-        {
-            label.push(rest[0]);
-        }
-        rest = &rest[len..];
-    }
-    found
 }
 
 impl Links {
@@ -399,25 +377,34 @@ impl Links {
             .any(|(_, piece)| text.contains(&squash(piece)))
     }
 
+    /// Draws the program's `own` links to files, as `Terminal::links` gives them, over a repaint,
+    /// which lost them.
+    pub(crate) fn own(&self, own: &[(String, Vec<u8>)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for (uri, draw) in own {
+            if let Some(url) = file_link(uri).and_then(|path| self.url(&linked_files(&path))) {
+                out.extend_from_slice(format!("\x1b]8;;{url}\x1b\\").as_bytes());
+                out.extend_from_slice(draw);
+                out.extend_from_slice(b"\x1b]8;;\x1b\\");
+            }
+        }
+        if !out.is_empty() {
+            // The cursor, colors, character set and margins stay as the repaint left them.
+            out.splice(..0, *b"\x1b7\x1b[?6l\x1b(B\x0f");
+            out.extend_from_slice(b"\x1b8");
+        }
+        out
+    }
+
     /// Makes the files `out` mentions clickable (OSC 8) and leaves how it looks alone: the paths
     /// of exported ones, to a program that works in `folders`, and the program's own links to any
     /// file, which open nothing on the phone.
-    /// For a repaint, `screen` is its text, where a wrapped path is still whole, `cols` its width, and
-    /// `labels` are the links it lost.
-    pub(crate) fn embed<'a>(
-        &self,
-        out: Vec<u8>,
-        screen: &str,
-        cols: u16,
-        folders: &[&str],
-        labels: impl IntoIterator<Item = &'a (String, String)>,
-    ) -> Vec<u8> {
+    /// For a repaint, `screen` is its text, where a wrapped path is still whole, and `cols` its width.
+    pub(crate) fn embed(&self, out: Vec<u8>, screen: &str, cols: u16, folders: &[&str]) -> Vec<u8> {
         let text = plain(&out);
         let text = String::from_utf8_lossy(&text);
-        // What is shown, and the files it may mean. What the program itself linked goes first.
-        let mut shows: Vec<(String, Vec<Source>)> =
-            labels.into_iter().map(|(label, path)| (label.clone(), linked_files(path))).collect();
-        shows.reverse();
+        // What is shown, and the files it may mean.
+        let mut shows: Vec<(String, Vec<Source>)> = Vec::new();
         let dirs = self.dirs();
         for (path, piece) in wrapped(&dirs, screen, cols.into()) {
             let mut files = self.files(&path, folders);
@@ -446,7 +433,7 @@ impl Links {
         while let Some(&b) = rest.first() {
             if let Some(len) = escape(rest) {
                 let (sequence, after) = rest.split_at(len);
-                let path = file_link(sequence);
+                let path = link_uri(sequence).and_then(file_link);
                 match path.and_then(|path| self.url(&linked_files(&path))) {
                     Some(url) => linked.extend_from_slice(format!("\x1b]8;;{url}\x1b\\").as_bytes()),
                     None => linked.extend_from_slice(sequence),
@@ -483,6 +470,7 @@ impl Links {
 
     /// The same files keep their URL for as long as the connection lasts.
     fn url(&self, files: &[Source]) -> Option<String> {
+        files.first()?;
         let mut tickets = self.tickets.lock().ok()?;
         let key = match tickets.iter().find(|t| t.files == files) {
             Some(t) => t.key.clone(),
@@ -501,11 +489,9 @@ impl Links {
 
 /// The files a program's own link to `path` may mean.
 fn linked_files(path: &str) -> Vec<Source> {
-    let mut files = vec![(String::new(), path.to_owned())];
-    if unplaced(path) != path {
-        files.push((String::new(), unplaced(path).to_owned()));
-    }
-    files
+    let mut paths = vec![path, unplaced(path)];
+    paths.dedup();
+    paths.into_iter().filter(|path| mime(path).is_some()).map(|path| (String::new(), path.to_owned())).collect()
 }
 
 fn read((root, name): &Source) -> Option<Vec<u8>> {
@@ -513,7 +499,9 @@ fn read((root, name): &Source) -> Option<Vec<u8>> {
     const MAX: u64 = 16 << 20;
     let file = if root.is_empty() {
         let path = Path::new(name).canonicalize().ok()?;
-        crate::platform::open_export(path.parent()?, path.file_name()?.to_str()?)
+        let name = path.file_name()?.to_str()?;
+        mime(name)?; // what a symlink leads to
+        crate::platform::open_export(path.parent()?, name)
     } else {
         // Not following links: only what is in the folder itself is shared.
         crate::platform::open_export(Path::new(root), name)
@@ -548,12 +536,9 @@ async fn respond(mut stream: TcpStream, tickets: &Tickets) -> std::io::Result<()
         .and_then(|ts| ts.iter().find(|t| Some(t.key.as_str()) == key).map(|t| t.files.clone()))
         .unwrap_or_default();
     let found = tokio::task::spawn_blocking(move || files.into_iter().find_map(|file| Some((read(&file)?, file.1))));
-    if let Ok(Some((data, name))) = found.await {
-        // A page of HTML or a script shows its text and does not run.
-        let kind = mime(&name).unwrap_or(match std::str::from_utf8(&data) {
-            Ok(_) => "text/plain; charset=utf-8",
-            Err(_) => "application/octet-stream",
-        });
+    if let Ok(Some((data, name))) = found.await
+        && let Some(kind) = mime(&name)
+    {
         // RFC 8187, encoding every byte that is not plainly safe in a header.
         let saved_as: String = name[name.rfind('/').map_or(0, |at| at + 1)..]
             .bytes()
@@ -596,9 +581,7 @@ mod tests {
         .await
         .unwrap();
         let root = dir.to_str().unwrap();
-        let embed = |out: &str, screen: &str| {
-            String::from_utf8(links.embed(out.into(), screen, 80, &[root], &labels(out.as_bytes()))).unwrap()
-        };
+        let embed = |out: &str, screen: &str| String::from_utf8(links.embed(out.into(), screen, 80, &[root])).unwrap();
         let url = links.url(&[(root.into(), "example file.png".into())]).unwrap();
         let link = |shown: &str| format!("\x1b]8;;{url}\x1b\\{shown}\x1b]8;;\x1b\\");
         let path = format!("{root}/example file.png");
@@ -630,9 +613,8 @@ mod tests {
         for cut in [root.len() - 3, root.len() + 1, root.len() + 6, long.len() - 2] {
             let (a, b) = long.split_at(cut);
             let cols = 2 + cut as u16;
-            let to = |paint: &str, screen: &str| {
-                String::from_utf8(links.embed(paint.into(), screen, cols, &[], &labels(b""))).unwrap()
-            };
+            let to =
+                |paint: &str, screen: &str| String::from_utf8(links.embed(paint.into(), screen, cols, &[])).unwrap();
             let url = links.url(&[(root.into(), "deep/report.pdf".into())]).unwrap();
             let rows = format!("{a}\x1b[0m \r\n\x1b[1m  {b}");
             let linked = format!("* \x1b]8;;{url}\x1b\\{rows}\x1b]8;;\x1b\\\r\nend");
@@ -673,7 +655,6 @@ mod tests {
         assert_eq!(embed(&format!("{title}{path}"), ""), format!("{title}{}", link(&path)));
         // A program's own link opens on this machine only: the same text gets the phone's URL.
         let folder = dir.file_name().unwrap().to_str().unwrap();
-        let label = format!("{folder}/example file.png");
         let own = |uri: &str| format!("\x1b]8;id=a;{uri}\x07{folder}/example \x1b[1mfile.png\x1b]8;;\x07");
         let local = own(&format!("file://{}", path.replace(' ', "%20")));
         let trusted = links.url(&linked_files(&path)).unwrap();
@@ -683,18 +664,18 @@ mod tests {
         for remote in
             ["file:////host/a.md", "file:///%5Chost/a.md", "file:///%5c%5chost/a.md", "file:///%3F%3F/UNC/a.md"]
         {
-            assert_eq!(file_link(format!("\x1b]8;;{remote}\x07").as_bytes()), None, "{remote}");
+            assert_eq!(file_link(remote), None, "{remote}");
         }
-        // A repaint has lost that link, but not where it led.
-        let known = labels(local.as_bytes());
-        assert_eq!(known, [(label.clone(), path.clone())]);
-        let repaint = |out: &str| String::from_utf8(links.embed(out.into(), "", 80, &[root], &known)).unwrap();
-        assert_eq!(
-            repaint(&format!("\x1b[2H{label}\r\n")),
-            format!("\x1b[2H{}\r\n", link(&label).replace(&url, &trusted))
-        );
+        // A repaint has lost that link, whatever its text, but the screen has not.
+        let mut screen = ghostty_vt::Terminal::new(20, 3, 0);
+        screen.write(format!("\r\n\x1b]8;;file://{}\x07報告\x1b]8;;\x07 報告", path.replace(' ', "%20")).as_bytes());
+        let again = String::from_utf8(links.own(&screen.links())).unwrap();
+        assert!(again.contains(&format!("\x1b]8;;{trusted}\x1b\\\x1b[2;1H")), "{again:?}");
+        assert_eq!(again.matches("報告").count(), 1);
+        assert!(links.own(&[("https://host/a.md".into(), vec![]), ("file:///x/a.rs".into(), vec![])]).is_empty());
         // Another path that ends the same is not that file; its last word may be one of its own.
-        assert!(!repaint(&format!("other/{label}")).contains(&trusted));
+        let other = format!("other/{folder}/example file.png");
+        assert!(!embed(&other, "").contains(&url));
         let key = url.rsplit('/').next().unwrap();
         async fn fetch(addr: SocketAddr, key: &str) -> Vec<u8> {
             let mut client = TcpStream::connect(addr).await.unwrap();
@@ -708,27 +689,29 @@ mod tests {
         // The URL has no name, so a download needs one to open in the right app.
         assert!(String::from_utf8_lossy(&got).contains("filename*=UTF-8''example%20file.png\r\n"));
         assert!(fetch(links.addr, "example.png").await.starts_with(b"HTTP/1.1 404"));
-        // The program's own links open any file, at the place in it they name, as text if it is.
+        // The program's own links open a shared format in any folder, at the place in it they name.
         let far = dir.with_extension("far");
         std::fs::create_dir_all(far.join(".plans")).unwrap();
-        std::fs::write(far.join(".plans/main.rs"), "fn main() {}").unwrap();
-        std::fs::write(far.join("page.html"), "<script>").unwrap();
-        std::fs::write(far.join("tool"), b"\xff\x00").unwrap();
-        for (name, kind) in [
-            (".plans/main.rs#L4", "text/plain"),
-            (".plans/main.rs:4:2", "text/plain"),
-            ("page.html", "text/plain"),
-            ("tool", "application/octet-stream"),
-        ] {
-            let out = embed(&format!("\x1b]8;;file://{}/{name}\x1b\\it\x1b]8;;\x1b\\", far.display()), "");
+        std::fs::write(far.join(".plans/plan.md"), "plan").unwrap();
+        let own = |name: &str| format!("\x1b]8;;file://{}/{name}\x1b\\it\x1b]8;;\x1b\\", far.display());
+        for name in [".plans/plan.md", ".plans/plan.md#L4", ".plans/plan.md:4:2"] {
+            let out = embed(&own(name), "");
             let key = out.split_once("\x1b\\").unwrap().0.rsplit('/').next().unwrap().to_owned();
             let got = String::from_utf8_lossy(&fetch(links.addr, &key).await).into_owned();
-            assert!(got.starts_with("HTTP/1.1 200") && got.contains(&format!("Content-Type: {kind}")), "{name}: {got}");
+            assert!(got.starts_with("HTTP/1.1 200") && got.ends_with("plan"), "{name}: {got}");
+        }
+        for other in ["main.rs", "main.rs#L4", "page.html", "id_ed25519"] {
+            assert_eq!(embed(&own(other), ""), own(other));
+        }
+        // Not even by a name that looks like one.
+        #[cfg(unix)]
+        {
+            std::fs::write(far.join("key"), "secret").unwrap();
+            std::os::unix::fs::symlink(far.join("key"), far.join("key.md")).unwrap();
+            assert!(read(&(String::new(), far.join("key.md").to_str().unwrap().into())).is_none());
         }
         // As plain text, the same path is not shared.
         assert_eq!(embed(&format!("{}/a.txt", far.display()), ""), format!("{}/a.txt", far.display()));
-        let seen = labels("\x1b]8;;file:///x/lib/main.rs#L4\x07main.rs:4\x1b]8;;\x07 \x1b]8;;file:///x/lib/b.md\x07x…/b.md\x1b]8;;\x07".as_bytes());
-        assert_eq!(seen.iter().map(|(label, _)| label.as_str()).collect::<Vec<_>>(), ["main.rs:4", "x…/b.md"]);
         std::fs::remove_dir_all(far).unwrap();
         // A file in a folder below, and in another shared folder, but nothing outside or hidden.
         #[cfg(unix)]

@@ -32,9 +32,11 @@ pub(crate) async fn join(cfg: crate::config::Config, conn: &Conn, hello: &serde_
     }
 }
 
-/// Where relative paths in a terminal start: the folder its program is in, or was started in.
-pub(crate) fn folders(terminal: &crate::terminals::Terminal) -> [&str; 2] {
-    [terminal.last_cwd.as_ref().unwrap_or(&terminal.cwd), &terminal.cwd]
+/// Where relative paths of the agent in a terminal start: the folder it is in, or was started in.
+/// None without an agent, which is a program that reports its status: only agents' files are linked.
+pub(crate) fn folders(terminal: &crate::terminals::Terminal) -> Option<[&str; 2]> {
+    terminal.status.as_ref()?;
+    Some([terminal.last_cwd.as_ref().unwrap_or(&terminal.cwd), &terminal.cwd])
 }
 
 /// Live output as this viewer needs it, and whether it needs a repaint: it lost an
@@ -42,15 +44,15 @@ pub(crate) fn folders(terminal: &crate::terminals::Terminal) -> [&str; 2] {
 pub(crate) fn live<'a>(
     filter: &mut Option<Box<Filter>>,
     screen: &ghostty_vt::Terminal,
-    folders: [&str; 2],
+    folders: Option<[&str; 2]>,
     bytes: &'a [u8],
 ) -> (Cow<'a, [u8]>, bool) {
     let Some(filter) = filter else { return (Cow::Borrowed(bytes), false) };
     let out = filter.output(bytes);
-    let out = match filter.conn.mobile.get() {
-        Some(Some(links)) => {
+    let out = match (filter.conn.mobile.get(), folders) {
+        (Some(Some(links)), Some(folders)) => {
             filter.stale |= links.split(&mut filter.line, &out) || links.broken(&out, screen);
-            links.embed(out, "", 0, &folders, None)
+            links.embed(out, "", 0, &folders)
         }
         _ => out,
     };
@@ -63,7 +65,7 @@ pub(crate) fn paint<'a>(
     filter: &mut Option<Box<Filter>>,
     screen: &ghostty_vt::Terminal,
     relay: Option<&crate::relay::Relay>,
-    folders: [&str; 2],
+    folders: Option<[&str; 2]>,
     paint: &'a [u8],
 ) -> Cow<'a, [u8]> {
     let Some(filter) = filter else { return Cow::Borrowed(paint) };
@@ -73,14 +75,12 @@ pub(crate) fn paint<'a>(
     }
     let out = filter.output(paint);
     filter.stale = false;
-    let out = match filter.conn.mobile.get() {
-        Some(Some(links)) => links.embed(
-            out,
-            &screen.visible_text(),
-            screen.size().0,
-            &folders,
-            relay.iter().flat_map(|relay| &relay.images.labels),
-        ),
+    let out = match (filter.conn.mobile.get(), folders) {
+        (Some(Some(links)), Some(folders)) => {
+            let mut out = links.embed(out, &screen.visible_text(), screen.size().0, &folders);
+            out.extend(links.own(&screen.links()));
+            out
+        }
         _ => out,
     };
     Cow::Owned(out)

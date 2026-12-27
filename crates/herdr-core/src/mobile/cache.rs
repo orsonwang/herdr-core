@@ -12,8 +12,6 @@ pub(crate) struct Cache {
     pending: Vec<u8>,
     partial: Option<Upload>,
     saved: VecDeque<Upload>,
-    /// Links to files the program made, which a repaint loses.
-    pub(super) labels: VecDeque<(String, String)>,
 }
 struct Upload {
     id: u32,
@@ -33,14 +31,6 @@ impl Cache {
     pub fn observe(&mut self, bytes: &[u8]) {
         if self.pending.is_empty() && !bytes.contains(&27) {
             return;
-        }
-        for link in super::links::labels(bytes) {
-            if !self.labels.contains(&link) {
-                self.labels.push_back(link);
-            }
-        }
-        while self.labels.len() > 64 {
-            self.labels.pop_front();
         }
         let mut buf = std::mem::take(&mut self.pending);
         buf.extend_from_slice(bytes);
