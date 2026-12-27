@@ -33,8 +33,11 @@ impl Cache {
             return;
         }
         let mut buf = std::mem::take(&mut self.pending);
-        buf.extend_from_slice(bytes);
-        let mut tail = buf.as_slice();
+        let mut tail = bytes;
+        if !buf.is_empty() {
+            buf.extend_from_slice(bytes);
+            tail = &buf;
+        }
         while let Some(i) = tail.windows(3).position(|s| s == START) {
             let rest = &tail[i + 3..];
             let Some(n) = rest.windows(2).position(|s| s == END) else {
@@ -63,8 +66,11 @@ impl Cache {
         if action == "d" {
             self.partial = None;
             match field("d=").unwrap_or("a") {
-                "a" | "A" => self.saved.clear(),
-                "i" | "I" => self.saved.retain(|entry| Some(entry.id) != id),
+                "A" => self.saved.clear(),
+                "I" => self.saved.retain(|entry| Some(entry.id) != id),
+                // The image itself stays, and may be placed again.
+                "a" => self.saved.iter_mut().for_each(|entry| entry.size = None),
+                "i" => self.saved.iter_mut().filter(|entry| Some(entry.id) == id).for_each(|entry| entry.size = None),
                 _ => {}
             }
             return;
@@ -78,14 +84,17 @@ impl Cache {
         let part = data.get(end + 1..).unwrap_or_default();
         if !matches!(action, "T" | "t")
             || field("t=").is_some_and(|t| t != "d")
-            || part.is_empty()
             || !part.iter().all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(b))
         {
             self.partial = None;
             return;
         }
-        let mut item = if let Some(id) = id {
-            self.partial = None;
+        // A later chunk may name its image too, but not say anew what it is.
+        let more_of = |item: &Upload| id.is_none_or(|id| id == item.id && field("a=").or(field("f=")).is_none());
+        let started = self.partial.take().filter(more_of);
+        let mut item = if let Some(item) = started {
+            item
+        } else if let Some(id) = id.filter(|_| !part.is_empty()) {
             let mut bytes = format!("\x1b_Ga=t,i={id},q=2").into_bytes();
             for key in ["f=", "s=", "v=", "o=", "S="] {
                 if let Some(v) = field(key)
@@ -95,8 +104,6 @@ impl Cache {
                 }
             }
             Upload { id, size: if field("U=") == Some("1") { size() } else { None }, bytes: Arc::new(bytes) }
-        } else if let Some(item) = self.partial.take() {
-            item
         } else {
             return;
         };

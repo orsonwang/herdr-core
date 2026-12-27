@@ -263,6 +263,9 @@ async fn connection(core: Arc<Core>, read: platform::AsyncRead, mut write: Write
         }
     };
     core.detach(&conn, None);
+    if let Some(Some(links)) = conn.mobile.get() {
+        links.close();
+    }
     crate::remote::conn_gone(&core, &conn);
     crate::remote::peer_left(&core, &conn);
     conn.gone.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -522,7 +525,7 @@ async fn handle(
     };
     let call = api::Call { core, conn, plain };
     let mut params = crate::remote::from_peer(core, conn, request["params"].clone());
-    crate::mobile::returned(conn, &mut params);
+    crate::mobile::returned(conn, method, &mut params);
     let result = match crate::remote::route(core, method, &params) {
         _ if method == "$/orphaned" => crate::remote::orphaned(core, conn, &params).await,
         Ok(Some((crate::remote::To::Machine(machine), params))) if method == "terminal.attach" => match conn {

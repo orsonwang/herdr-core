@@ -130,3 +130,85 @@ fn only_the_files_of_agents_are_linked() {
         Some(serde_json::from_value(serde_json::json!({ "state": "idle", "app": "claude-code" })).unwrap());
     assert_eq!(folders(&terminal), Some(["/b", "/a"]));
 }
+
+#[test]
+fn image_ids_come_in_every_form_of_color() {
+    for (sgr, translated) in [
+        ("38;2;0;0;1", true),
+        ("1;38;2;0;0;1;4:3", true),
+        ("38:2:0:0:1", true),
+        ("38:2::0:0:1", true),
+        ("38:2:0:0:0:1", true),
+        ("38;5;1", true),
+        ("38:5:1", true),
+        ("48;2;0;0;1", false),
+        ("38;2;0;0;1;31", false),
+    ] {
+        let mut filter = Filter::default();
+        let source = format!("\x1b_Ga=p,U=1,i=1,c=1,r=1;\x1b\\\x1b[{sgr}m\u{10eeee}\u{305}\u{305} ");
+        let out = String::from_utf8(filter.output(source.as_bytes())).unwrap();
+        assert_eq!(!out.contains('\u{10eeee}'), translated, "{sgr}");
+    }
+}
+
+#[test]
+fn an_image_id_with_a_high_byte_is_not_the_one_without() {
+    let mut filter = Filter::default();
+    let high = 1 | 2 << 24;
+    let place = format!("\x1b_Ga=p,U=1,i=1,c=1,r=1;\x1b\\\x1b_Ga=p,U=1,i={high},c=1,r=1;\x1b\\");
+    filter.output(place.as_bytes());
+    let out = filter.output("\x1b[38;2;0;0;1m\u{10eeee}\u{305}\u{305}\u{30e} \u{10eeee}\u{305}\u{305} ".as_bytes());
+    let out = String::from_utf8(out).unwrap();
+    assert!(out.contains(&format!("a=p,i={high},")) && out.contains("a=p,i=1,"), "{out:?}");
+    assert!(!out.contains('\u{30e}'));
+}
+
+#[test]
+fn sequences_reach_the_links_whole() {
+    for whole in ["\x1b]0;title /r/a.md\x07", "\x1b]8;;file:///r/a.md\x1b\\", "\x1bPq\x07/r/a.md\x1b\\"] {
+        for at in 1..whole.len() {
+            let mut filter = Filter::default();
+            assert_eq!(filter.output(&whole.as_bytes()[..at]), b"", "{whole:?} at {at}");
+            assert_eq!(filter.output(&whole.as_bytes()[at..]), whole.as_bytes(), "{whole:?} at {at}");
+        }
+    }
+}
+
+#[test]
+fn the_cache_takes_every_form_of_upload_and_keeps_images_that_lost_their_place() {
+    let place = "\x1b_Ga=p,U=1,i=1,c=1,r=1;\x1b\\";
+    let cached = |sent: &str| {
+        let mut cache = Cache::default();
+        cache.observe(sent.as_bytes());
+        let mut filter = Filter::default();
+        cache.seed(&mut filter);
+        filter.uploads.get(&1).map(|upload| String::from_utf8(upload.to_vec()).unwrap())
+    };
+    for end in ["\x1b_Gm=0;\x1b\\", "\x1b_Gi=1,m=0;BBBB\x1b\\"] {
+        let upload = cached(&format!("\x1b_Ga=t,i=1,f=100,m=1;AAAA\x1b\\{end}{place}")).unwrap();
+        assert!(upload.contains("m=1;AAAA") && upload.contains("m=0;"), "{upload:?}");
+    }
+    let image = "\x1b_Ga=T,U=1,i=1,c=1,r=1,f=100;AAAA\x1b\\";
+    for (delete, again) in [("d=i,i=1", true), ("d=a", true), ("d=I,i=1", false), ("d=A", false)] {
+        let deleted = format!("{image}\x1b_Ga=d,{delete};\x1b\\");
+        assert_eq!(cached(&deleted), None, "{delete}");
+        assert_eq!(cached(&format!("{deleted}{place}")).is_some(), again, "{delete}");
+    }
+}
+
+#[tokio::test]
+async fn an_unfinished_sequence_stays_last_in_a_repaint() {
+    let conn = Arc::new(Conn::default());
+    let home = Ipv4Addr::LOCALHOST;
+    assert!(conn.mobile.set(links::Links::listen(home, home).await).is_ok());
+    let mut filter = Filter::new(&conn);
+    let mut screen = ghostty_vt::Terminal::new(40, 3, 0);
+    screen.write(b"\x1b]8;;file:///r/a.md\x07it\x1b]8;;\x07 \x1b]0;tit");
+    let mut whole = screen.paint(0);
+    whole.extend(screen.continuation().unwrap());
+    let out = paint(&mut filter, &screen, None, Some(["/", "/"]), &whole).into_owned();
+    let (rest, _) = live(&mut filter, &screen, None, b"le\x07 text");
+    let out = String::from_utf8([&out[..], &rest].concat()).unwrap();
+    assert!(out.contains("http://"), "{out:?}");
+    assert!(out.ends_with("\x1b]0;title\x07 text"), "{out:?}");
+}

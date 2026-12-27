@@ -200,23 +200,19 @@ impl Core {
             paint
         });
         let mut behind = Vec::new();
-        for (index, v) in st.viewers.get_mut(&id).into_iter().flatten().enumerate().filter(|_| !scrolling) {
+        let State { viewers, screens, relays, reg, .. } = &mut *st;
+        let (screen, folders) = (&screens[&id], reg.terminals.get(&id).and_then(crate::mobile::folders));
+        for (index, v) in viewers.get_mut(&id).into_iter().flatten().enumerate().filter(|_| !scrolling) {
             if v.repaint_pending {
                 continue;
             }
-            let bytes = if v.recovering {
+            let (bytes, stale) = if v.recovering {
                 let Some(paint) = &recovered else { continue };
                 v.recovering = false;
-                paint
+                (crate::mobile::paint(&mut v.mobile, screen, relays.get(&id), folders, paint), false)
             } else {
-                &out
+                crate::mobile::live(&mut v.mobile, screen, folders, &out)
             };
-            let (bytes, stale) = crate::mobile::live(
-                &mut v.mobile,
-                &st.screens[&id],
-                crate::mobile::folders(&st.reg.terminals[&id]),
-                bytes,
-            );
             v.conn.with(|ob| {
                 if !ob.data(v.channel, &bytes) || stale {
                     behind.push(index);
@@ -234,7 +230,10 @@ impl Core {
                 let paint = crate::mobile::paint(&mut v.mobile, &screens[&id], relays.get(&id), folders, &paint);
                 v.recovering = recovering;
                 v.conn.with(|ob| {
-                    ob.data(v.channel, &paint);
+                    // A mobile viewer's repaint may meet a backlog, which it then replaces.
+                    if !ob.data(v.channel, &paint) {
+                        ob.data(v.channel, &paint);
+                    }
                 });
             }
         }

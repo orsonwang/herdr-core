@@ -55,8 +55,9 @@ pub(crate) async fn join(
 
 /// The phone app drops its line in the background and comes back when it is opened again. Its
 /// viewer is then the one in use and sets the size, unlike a computer's after a dropped line.
-pub(crate) fn returned(conn: Option<&Arc<Conn>>, params: &mut serde_json::Value) {
-    if params["resumed"] == true && conn.is_some_and(|conn| conn.mobile.get().is_some()) {
+pub(crate) fn returned(conn: Option<&Arc<Conn>>, method: &str, params: &mut serde_json::Value) {
+    if method == "terminal.attach" && params["resumed"] == true && conn.is_some_and(|conn| conn.mobile.get().is_some())
+    {
         params["resumed"] = false.into();
     }
 }
@@ -80,8 +81,9 @@ pub(crate) fn live<'a>(
     let out = filter.output(bytes);
     let out = match (filter.conn.mobile.get(), folders) {
         (Some(Some(links)), Some(folders)) => {
-            filter.stale |= links::Links::split(&mut filter.line, &out) || links::Links::broken(&out, screen);
-            links.embed(out, "", 0, &folders)
+            filter.stale |=
+                links::Links::split(&mut filter.line, &out) || links::Links::broken(&filter.wrapped, &out, screen);
+            links.embed(out, "", 0, &folders, &mut filter.inside)
         }
         _ => out,
     };
@@ -102,16 +104,21 @@ pub(crate) fn paint<'a>(
     if let Some(relay) = relay {
         relay.images.seed(filter);
     }
+    // A sequence the program has not finished comes last: nothing may go in between.
+    let open = screen.continuation().filter(|open| paint.ends_with(open)).unwrap_or_default();
+    let (paint, open) = paint.split_at(paint.len() - open.len());
     let out = filter.output(paint);
     filter.stale = false;
-    let out = match (filter.conn.mobile.get(), folders) {
+    let mut out = match (filter.conn.mobile.get(), folders) {
         (Some(Some(links)), Some(folders)) => {
-            let mut out = links.embed(out, &screen.visible_text(), screen.size().0, &folders);
+            filter.wrapped = links::Links::wrapped(screen);
+            let mut out = links.embed(out, &screen.visible_text(), screen.size().0, &folders, &mut filter.inside);
             out.extend(links.own(&screen.links()));
             out
         }
         _ => out,
     };
+    out.extend(filter.output(open));
     Cow::Owned(out)
 }
 
@@ -127,6 +134,10 @@ pub(crate) struct Filter {
     /// Placeholders went out as they are: their image was not there yet.
     unknown: bool,
     line: Vec<u8>,
+    /// Whether a link of the program's own is open.
+    inside: bool,
+    /// The paths broken over rows that the last repaint linked.
+    wrapped: HashSet<String>,
     color: Option<u32>,
     pending: Vec<u8>,
 }
@@ -163,7 +174,8 @@ impl Filter {
             return None;
         }
         if self.images.len() >= 1024 {
-            self.images.clear()
+            self.images.clear();
+            self.drawn.clear();
         }
         self.stale |= self.unknown || self.drawn.contains(&id);
         self.uploads.remove(&id);
@@ -184,27 +196,26 @@ impl Filter {
 
     fn sgr(&mut self, bytes: &[u8]) {
         let Ok(s) = std::str::from_utf8(bytes) else { return };
-        let mut fields = s.split([';', ':']);
-        while let Some(part) = fields.next() {
-            match part {
-                "38" | "48" | "58" => {
-                    let n = match fields.next() {
-                        Some("2") => 3,
-                        Some("5") => 1,
-                        _ => return,
-                    };
-                    let mut id = 0;
-                    for _ in 0..n {
-                        let Some(v) = fields.find(|v| !v.is_empty()).and_then(|v| v.parse::<u8>().ok()) else { return };
-                        id = (id << 8) | u32::from(v);
-                    }
-                    if part == "38" {
-                        self.color = Some(id)
-                    }
-                }
-                "" | "0" | "39" => self.color = None,
-                _ => {}
+        let id = |parts: &[&str]| parts.iter().try_fold(0, |id, v| Some((id << 8) | u32::from(v.parse::<u8>().ok()?)));
+        let mut rest: Vec<_> = s.split(';').collect();
+        while let Some(part) = rest.first() {
+            let parts: Vec<_> = part.split(':').collect();
+            // As one parameter, a color may name its color space first.
+            let (of, color, len) = match (&parts[..], &rest[..]) {
+                ([of @ ("38" | "48" | "58"), "2", _, rgb @ ..], _) if rgb.len() >= 3 => (*of, id(&rgb[..3]), 1),
+                ([of @ ("38" | "48" | "58"), "2", rgb @ ..], _) => (*of, id(rgb), 1),
+                ([of @ ("38" | "48" | "58"), "5", n], _) => (*of, id(&[n]), 1),
+                (_, [of @ ("38" | "48" | "58"), "2", r, g, b, ..]) => (*of, id(&[r, g, b]), 5),
+                (_, [of @ ("38" | "48" | "58"), "5", n, ..]) => (*of, id(&[n]), 3),
+                (_, ["38" | "48" | "58", ..]) => return,
+                (["" | "0" | "30" | "31" | "32" | "33" | "34" | "35" | "36" | "37" | "39"], _)
+                | (["90" | "91" | "92" | "93" | "94" | "95" | "96" | "97"], _) => ("38", None, 1),
+                _ => ("", None, 1),
+            };
+            if of == "38" {
+                self.color = color
             }
+            rest.drain(..len);
         }
     }
 
@@ -214,7 +225,9 @@ impl Filter {
         let mut id = self.color?;
         let mut first = true;
         for i in 0..3 {
-            if i == 2 && self.images.contains_key(&id) {
+            // The third mark is optional. Wait for it only if there is no such image without it.
+            let known = i == 2 && self.images.contains_key(&id);
+            if known && bytes.len() == end {
                 break;
             }
             let b = *bytes.get(end)?;
@@ -225,6 +238,9 @@ impl Filter {
             };
             let mark = std::str::from_utf8(bytes.get(end..end + n)?).ok().and_then(|s| s.chars().next());
             let Some(index) = mark.and_then(|m| MARKS.binary_search(&(m as u32)).ok()) else {
+                if known {
+                    break;
+                }
                 out.extend_from_slice(&bytes[..end]);
                 return Some(end);
             };
@@ -281,12 +297,13 @@ impl Filter {
                 if input.len() < 256 {
                     break;
                 }
-            } else if input.starts_with(b"\x1b]8;") {
-                // A link of the program's own may need another address: it takes all of it.
-                if !input[2..].iter().any(|b| matches!(b, 7 | 0x1b)) && input.len() < 4096 {
+            } else if let [0x1b, kind @ (b']' | b'P' | b'X' | b'^'), text @ ..] = input {
+                // Whole, or the rest of a title would pass for text, and that of a link for another one.
+                let end = text.iter().position(|b| *b == 0x1b || *b == 7 && *kind == b']');
+                if end.is_none_or(|end| text[end..] == [0x1b]) && input.len() < 4096 {
                     break;
                 }
-            } else if b"\x1b_G".starts_with(input) || b"\x1b]8;".starts_with(input) {
+            } else if b"\x1b_G".starts_with(input) {
                 break;
             } else if self.color.is_some() && !self.images.is_empty() {
                 if input.starts_with(CELL) {

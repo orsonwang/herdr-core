@@ -700,13 +700,12 @@ pub fn exit_signal(_: &std::process::ExitStatus) -> Option<i32> {
     None
 }
 
-/// Opens a file below `root`, checking where the opened file really is: a folder on the way
-/// could be a link, or become one after any check of the path.
-pub(crate) fn open_export(root: &std::path::Path, name: &str) -> io::Result<File> {
+/// Opens the regular file at `path`, which `canonicalize` gave, checking where the opened file
+/// really is: a folder on the way could have become a link meanwhile.
+pub(crate) fn open_regular(path: &std::path::Path) -> io::Result<File> {
     use std::os::windows::ffi::OsStringExt;
     use std::os::windows::fs::OpenOptionsExt;
-    let path = root.canonicalize()?.join(name);
-    let file = File::options().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&path)?;
+    let file = File::options().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
     if !file.metadata()?.is_file() {
         return Err(io::Error::other("not a regular file"));
     }
@@ -720,6 +719,11 @@ pub(crate) fn open_export(root: &std::path::Path, name: &str) -> io::Result<File
         return Err(io::Error::other("leaves its folder"));
     }
     Ok(file)
+}
+
+/// The path that the path of a `file://` URI means: it starts with its drive, as in `/C:/`.
+pub(crate) fn uri_path(path: &str) -> &str {
+    if path.get(2..4) == Some(":/") { &path[1..] } else { path }
 }
 
 pub fn random_bytes(bytes: &mut [u8]) {
