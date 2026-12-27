@@ -7,6 +7,7 @@ mod tests;
 use crate::wire::Conn;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::io::Write;
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 
@@ -30,13 +31,25 @@ pub(crate) fn mark(line: &mut Vec<u8>) {
 }
 
 /// Makes a connection from a phone a mobile one. Its file links open only on that phone.
-pub(crate) async fn join(cfg: crate::config::Config, conn: &Conn, hello: &serde_json::Value) {
+/// A config that cannot be read may turn this off, so it does.
+pub(crate) async fn join(
+    cfg: Result<crate::config::Config, crate::rpc::RpcError>,
+    conn: &Conn,
+    hello: &serde_json::Value,
+) {
     // Other machines' cores also come in this way.
-    if cfg.mobile == Some(false) || !hello["core"].is_null() {
+    if !hello["core"].is_null() {
         return;
     }
-    if let Some([phone, host]) = tailnet(hello["mobile_ssh"].as_str().unwrap_or_default()) {
-        let _ = conn.mobile.set(links::Links::listen(phone, host).await);
+    let Some([phone, host]) = tailnet(hello["mobile_ssh"].as_str().unwrap_or_default()) else { return };
+    match cfg {
+        Ok(cfg) if cfg.mobile != Some(false) => {
+            let _ = conn.mobile.set(links::Links::listen(phone, host).await);
+        }
+        Ok(_) => {}
+        Err(error) => {
+            let _ = writeln!(std::io::stderr(), "core: {}; mobile support is off", error.message);
+        }
     }
 }
 

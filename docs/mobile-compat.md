@@ -10,6 +10,8 @@ None is needed. A viewer that signs in over SSH from a Tailscale IPv4 address (1
 mobile = false
 ```
 
+It is also off while that file has a mistake in it; the core's log says so. Turn it off on a computer whose own network, not Tailscale, uses 100.64.0.0/10, as some providers do: file links would cross that network unencrypted.
+
 The SSH process needs both addresses in `SSH_CONNECTION`. This matches device addresses, so all non-core viewers connecting from them receive the compatibility stream. Other computers that list this machine connect as a core and are not affected. File links go only to viewers that signed in over SSH, and each opens only on the device it was made for. A proxy that rewrites the source can prevent a match. Connections from other addresses keep their original bytes. Relayed terminals on other machines are outside this implementation.
 
 ## Size

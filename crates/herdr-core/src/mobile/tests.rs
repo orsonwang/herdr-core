@@ -4,9 +4,15 @@ use super::*;
 async fn phones_on_tailscale_opt_in() {
     let to = "100.64.1.3 22";
     let hello = |ssh: String| serde_json::json!({ "mobile_ssh": ssh });
-    let joined = async |mobile, hello| {
+    let dir = crate::test_tmp().join(crate::platform::random_hex());
+    std::fs::create_dir(&dir).unwrap();
+    let file = dir.join("config.toml");
+    let joined = async |config: Option<&str>, hello| {
+        if let Some(text) = config {
+            std::fs::write(&file, text).unwrap();
+        }
         let conn = Conn::default();
-        join(crate::config::Config { mobile, ..Default::default() }, &conn, &hello).await;
+        join(crate::config::load(&file), &conn, &hello).await;
         conn.mobile.get().is_some()
     };
     for (ip, phone) in [
@@ -19,13 +25,19 @@ async fn phones_on_tailscale_opt_in() {
         assert_eq!(joined(None, hello(format!("{ip} 1234 {to}"))).await, phone, "{ip}");
     }
     let phone = hello(format!("100.64.1.2 1234 {to}"));
-    assert!(!joined(Some(false), phone.clone()).await);
-    let mut core = phone;
-    core["core"] = "other machine".into();
-    assert!(!joined(None, core).await);
     for bad in ["", "100.64.1.2", "100.64.1.2 1234 192.168.1.3 22"] {
         assert!(!joined(None, hello(bad.into())).await, "{bad}");
     }
+    let mut core = phone.clone();
+    core["core"] = "other machine".into();
+    assert!(!joined(None, core).await);
+    // A config with a mistake in it may say so too.
+    for (text, on) in
+        [("mobile = true", true), ("mobile = false", false), ("mobile = false\nnotes = 3", false), ("mobile = ", false)]
+    {
+        assert_eq!(joined(Some(text), phone.clone()).await, on, "{text}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]

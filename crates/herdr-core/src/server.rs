@@ -249,7 +249,7 @@ async fn connection(core: Arc<Core>, read: platform::AsyncRead, mut write: Write
     let mut writer = tokio::spawn(write_frames(core.clone(), conn.clone(), write));
     // Another core dialing in says who it is in its hello.
     let hello: Value = serde_json::from_str(&line).unwrap_or_default();
-    crate::mobile::join(core.settings(), &conn, &hello["params"]).await;
+    crate::mobile::join(crate::config::load(&core.paths.config), &conn, &hello["params"]).await;
     crate::remote::peer_joined(&core, &conn, &hello["params"]);
     // It ends when it closes, can't be written to, or stopped reading so long
     // that its replies passed `MAX_CONTROL`.
