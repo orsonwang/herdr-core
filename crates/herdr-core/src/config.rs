@@ -8,10 +8,8 @@ use std::time::Duration;
 
 #[derive(Deserialize, Default)]
 pub struct Config {
-    /// SSH source of mobile viewers: a phone's address, or a range such as Tailscale's `100.64.0.0/10`.
-    pub mobile_peer: Option<crate::mobile::Phones>,
-    /// This machine's Tailscale address, where the files of agents open on the phone (default: they do not).
-    pub mobile_bind: Option<std::net::Ipv4Addr>,
+    /// Images, sizes and file links for phones that come in over SSH from a Tailscale address (default on).
+    pub mobile: Option<bool>,
     /// Executable and arguments for new shells (default: this machine's shell).
     pub shell: Option<Vec<String>>,
     /// The chord that detaches `hc attach`: `ctrl+<key>`, default `ctrl+\`.

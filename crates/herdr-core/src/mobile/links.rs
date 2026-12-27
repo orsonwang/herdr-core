@@ -293,16 +293,7 @@ fn unplaced(path: &str) -> &str {
 }
 
 impl Links {
-    pub(crate) async fn start(cfg: crate::config::Config, peer: Ipv4Addr) -> Option<Self> {
-        let host = cfg.mobile_bind?;
-        let tail = |ip: Ipv4Addr| u32::from(ip) >> 22 == u32::from(Ipv4Addr::new(100, 64, 0, 0)) >> 22;
-        if !tail(peer) || !tail(host) {
-            return None;
-        }
-        Self::listen(peer, host).await
-    }
-
-    async fn listen(peer: Ipv4Addr, host: Ipv4Addr) -> Option<Self> {
+    pub(crate) async fn listen(peer: Ipv4Addr, host: Ipv4Addr) -> Option<Self> {
         let socket = TcpListener::bind((host, 0)).await.ok()?;
         let addr = socket.local_addr().ok()?;
         let tickets = Tickets::default();

@@ -1,25 +1,30 @@
 use super::*;
 
-#[test]
-fn only_configured_ssh_sources_opt_in() {
-    let from = |phones: &str, ip: &str| {
-        let phones = Phones::try_from(phones.to_owned()).unwrap();
-        let found = selected(Some(&phones), &format!("{ip} 1234 100.64.1.3 22"));
-        assert!(found.is_none_or(|found| found.to_string() == ip));
-        found.is_some()
+#[tokio::test]
+async fn phones_on_tailscale_opt_in() {
+    let to = "100.64.1.3 22";
+    let hello = |ssh: String| serde_json::json!({ "mobile_ssh": ssh });
+    let joined = async |mobile, hello| {
+        let conn = Conn::default();
+        join(crate::config::Config { mobile, ..Default::default() }, &conn, &hello).await;
+        conn.mobile.get().is_some()
     };
-    assert!(from("100.64.1.2", "100.64.1.2"));
-    assert!(!from("100.64.1.2", "100.64.1.20"));
-    for (ip, tailnet) in
-        [("100.64.0.0", true), ("100.127.255.255", true), ("100.128.0.0", false), ("192.168.1.2", false)]
-    {
-        assert_eq!(from("100.64.0.0/10", ip), tailnet, "{ip}");
+    for (ip, phone) in [
+        ("100.64.0.0", true),
+        ("100.127.255.255", true),
+        ("100.128.0.0", false),
+        ("192.168.1.2", false),
+        ("fd7a::1", false),
+    ] {
+        assert_eq!(joined(None, hello(format!("{ip} 1234 {to}"))).await, phone, "{ip}");
     }
-    assert!(from("0.0.0.0/0", "192.168.1.2"));
-    assert!(!from("100.64.0.0/10", ""));
-    assert!(selected(None, "100.64.1.2 1234 100.64.1.3 22").is_none());
-    for bad in ["", "phone", "100.64.0.0/33", "100.64.0.0/", "100.64.0.0/-1"] {
-        assert!(Phones::try_from(bad.to_owned()).is_err(), "{bad}");
+    let phone = hello(format!("100.64.1.2 1234 {to}"));
+    assert!(!joined(Some(false), phone.clone()).await);
+    let mut core = phone;
+    core["core"] = "other machine".into();
+    assert!(!joined(None, core).await);
+    for bad in ["", "100.64.1.2", "100.64.1.2 1234 192.168.1.3 22"] {
+        assert!(!joined(None, hello(bad.into())).await, "{bad}");
     }
 }
 

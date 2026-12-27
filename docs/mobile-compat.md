@@ -4,18 +4,17 @@ This branch is based on v0.1.23. Both the SSH-side `herdr-core connect` executab
 
 ## Configuration
 
-Put the settings in the host's `~/.config/herdr-core/config.toml` and reconnect. Replace the computer's address.
+None is needed. A viewer that signs in over SSH from a Tailscale IPv4 address (100.64.0.0/10) to this computer's own Tailscale address gets everything below. To turn it off, put this in the host's `~/.config/herdr-core/config.toml` and reconnect:
 
 ```toml
-mobile_peer = "100.64.0.0/10"   # every Tailscale device, or one phone's address
-mobile_bind = "100.64.1.3"   # computer
+mobile = false
 ```
 
-Use only `mobile_peer` for image translation and the size on return. Omit both keys and every viewer gets the original stream (the image cache below is kept either way). The SSH process needs the original source in `SSH_CONNECTION`. This matches device addresses, so all non-core viewers connecting from them receive the compatibility stream. Other computers that list this machine connect as a core and are not affected. File links go only to viewers that signed in over SSH, and each opens only on the device it was made for. A proxy that rewrites the source can prevent a match. Connections from addresses outside `mobile_peer` keep their original bytes. Relayed terminals on other machines are outside this implementation.
+The SSH process needs both addresses in `SSH_CONNECTION`. This matches device addresses, so all non-core viewers connecting from them receive the compatibility stream. Other computers that list this machine connect as a core and are not affected. File links go only to viewers that signed in over SSH, and each opens only on the device it was made for. A proxy that rewrites the source can prevent a match. Connections from other addresses keep their original bytes. Relayed terminals on other machines are outside this implementation.
 
 ## Size
 
-The phone app drops its connection in the background and reconnects when it is opened again. Its open terminal then takes the phone's size at once. The app connects to each machine it lists directly, so a machine needs this patch and `mobile_peer` itself. A computer that reconnects after a dropped line still waits until it is used, as upstream. Typing on the computer gives it its size back.
+The phone app drops its connection in the background and reconnects when it is opened again. Its open terminal then takes the phone's size at once. The app connects to each machine it lists directly, so each machine needs this patch itself. A computer that reconnects after a dropped line still waits until it is used, as upstream. Typing on the computer gives it its size back.
 
 ## Images
 
@@ -29,7 +28,7 @@ The filter converts explicit rectangular virtual placements with image ID, colum
 
 ## File links
 
-Set `mobile_bind` to turn them on. The addresses must be in 100.64.0.0/10 and a phone must be able to reach the host's dynamic TCP port via Tailscale. The listener binds the configured address and checks the peer IP. An address match is not proof of the device's operating system or identity. Use a trusted tailnet and restrict access with network policy.
+A phone must be able to reach the host's dynamic TCP port via Tailscale. The listener binds the address that the phone signed in to and checks the peer IP. An address match is not proof of the device's operating system or identity. Use a trusted tailnet and restrict access with network policy.
 
 Only agents' files are linked: in a terminal whose program reports its status (OSC 7501), as Claude Code, Codex and agy do. What a shell or another program prints stays as it is.
 
