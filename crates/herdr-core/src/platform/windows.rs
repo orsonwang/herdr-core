@@ -700,15 +700,24 @@ pub fn exit_signal(_: &std::process::ExitStatus) -> Option<i32> {
     None
 }
 
+/// Opens a file below `root`, checking where the opened file really is: a folder on the way
+/// could be a link, or become one after any check of the path.
 pub(crate) fn open_export(root: &std::path::Path, name: &str) -> io::Result<File> {
+    use std::os::windows::ffi::OsStringExt;
     use std::os::windows::fs::OpenOptionsExt;
     let path = root.canonicalize()?.join(name);
-    if path.canonicalize()? != path {
-        return Err(io::Error::other("leaves its folder"));
-    }
-    let file = File::options().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(path)?;
+    let file = File::options().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT).open(&path)?;
     if !file.metadata()?.is_file() {
         return Err(io::Error::other("not a regular file"));
+    }
+    let mut real = vec![0u16; 32768];
+    // The default flags give the form `canonicalize` does.
+    let len = unsafe { GetFinalPathNameByHandleW(file.as_raw_handle(), real.as_mut_ptr(), real.len() as u32, 0) };
+    if len == 0 || len as usize >= real.len() {
+        return Err(io::Error::last_os_error());
+    }
+    if std::ffi::OsString::from_wide(&real[..len as usize]) != path.as_os_str() {
+        return Err(io::Error::other("leaves its folder"));
     }
     Ok(file)
 }
