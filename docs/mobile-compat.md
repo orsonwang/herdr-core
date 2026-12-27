@@ -12,7 +12,11 @@ mobile_bind = "100.64.1.3"   # computer
 mobile_share = ["/home/me/mobile-exports", "/home/me/projects"]   # or one path
 ```
 
-Use only `mobile_peer` for image translation. Omit all three keys and every viewer gets the original stream (the image cache below is kept either way). The SSH process needs the original source in `SSH_CONNECTION`. This matches a device address, so all non-core viewers connecting from that address receive the compatibility stream. A proxy that rewrites the source can prevent a match. Connections from a desktop on a different address keep their original bytes. Relayed terminals on other machines are outside this implementation.
+Use only `mobile_peer` for image translation and the size on return. Omit all three keys and every viewer gets the original stream (the image cache below is kept either way). The SSH process needs the original source in `SSH_CONNECTION`. This matches a device address, so all non-core viewers connecting from that address receive the compatibility stream. A proxy that rewrites the source can prevent a match. Connections from a desktop on a different address keep their original bytes. Relayed terminals on other machines are outside this implementation.
+
+## Size
+
+The phone app drops its connection in the background and reconnects when it is opened again. Its open terminal then takes the phone's size at once. The app connects to each machine it lists directly, so a machine needs this patch and `mobile_peer` itself. A computer that reconnects after a dropped line still waits until it is used, as upstream. Typing on the computer gives it its size back.
 
 ## Images
 

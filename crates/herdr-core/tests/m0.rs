@@ -340,6 +340,24 @@ fn mobile_connect_changes_only_its_live_view() {
     };
     assert!(repaint.contains("a=p,i=1"), "{repaint:?}");
     assert!(!repaint.contains('\u{10eeee}'));
+    // Back in the app after its line dropped, the phone sets the size again. A computer does not.
+    let mut attach = |id: u64, observe: bool, cols: u16| {
+        let params = json!({"terminal":t,"cols":cols,"rows":20,"resumed":true,"observe":observe});
+        let req = json!({"jsonrpc":"2.0","id":id,"method":"terminal.attach","params":params});
+        input.write_all(&wire::encode(0, wire::DATA, req.to_string().as_bytes())).unwrap();
+        loop {
+            let (ch, _, data) = read_frame(&mut output);
+            if ch == 0 {
+                let reply: Value = serde_json::from_slice(&data).unwrap();
+                assert!(reply["result"]["channel"].is_number(), "{reply}");
+                break s.json(&["get", &t])["cols"].clone();
+            }
+        }
+    };
+    assert_eq!(attach(4, true, 50), 90, "watching never sets the size");
+    assert_eq!(attach(5, false, 41), 41);
+    let _back = Viewer::attach(&s, &t, 100, 30, json!({"resumed": true}));
+    assert_eq!(s.json(&["get", &t])["cols"], 41);
     drop(input);
     assert!(child.wait().unwrap().success());
 }

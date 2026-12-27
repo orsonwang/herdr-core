@@ -521,7 +521,8 @@ async fn handle(
         return reply(rpc::response(request["id"].clone(), Err(err)));
     };
     let call = api::Call { core, conn, plain };
-    let params = crate::remote::from_peer(core, conn, request["params"].clone());
+    let mut params = crate::remote::from_peer(core, conn, request["params"].clone());
+    crate::mobile::returned(conn, &mut params);
     let result = match crate::remote::route(core, method, &params) {
         _ if method == "$/orphaned" => crate::remote::orphaned(core, conn, &params).await,
         Ok(Some((crate::remote::To::Machine(machine), params))) if method == "terminal.attach" => match conn {

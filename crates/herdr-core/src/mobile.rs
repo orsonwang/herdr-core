@@ -32,6 +32,14 @@ pub(crate) async fn join(cfg: crate::config::Config, conn: &Conn, hello: &serde_
     }
 }
 
+/// The phone app drops its line in the background and comes back when it is opened again. Its
+/// viewer is then the one in use and sets the size, unlike a computer's after a dropped line.
+pub(crate) fn returned(conn: Option<&Arc<Conn>>, params: &mut serde_json::Value) {
+    if params["resumed"] == true && conn.is_some_and(|conn| conn.mobile.get().is_some()) {
+        params["resumed"] = false.into();
+    }
+}
+
 /// Where relative paths of the agent in a terminal start: the folder it is in, or was started in.
 /// None without an agent, which is a program that reports its status: only agents' files are linked.
 pub(crate) fn folders(terminal: &crate::terminals::Terminal) -> Option<[&str; 2]> {
