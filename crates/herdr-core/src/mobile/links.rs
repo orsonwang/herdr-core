@@ -48,7 +48,7 @@ pub(super) fn names<'a>(root: &str, text: &'a str) -> Vec<&'a str> {
     let word = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-');
     let name = |at: usize| {
         // Part of a longer path or a URL is not this folder.
-        if text[..at].ends_with(|c: char| c.is_alphanumeric() || matches!(c, '/' | '.' | '_' | '-')) {
+        if text[..at].ends_with(|c: char| word(c) || matches!(c, '/' | '.')) {
             return None;
         }
         let rest = text[at + root.len()..].strip_prefix('/')?;
@@ -70,6 +70,11 @@ pub(super) fn names<'a>(root: &str, text: &'a str) -> Vec<&'a str> {
     text.match_indices(root).filter_map(|(at, _)| name(at)).collect()
 }
 
+/// The name of the file `path` is, if the folder shares it.
+fn exported<'a>(root: &str, path: &'a str) -> Option<&'a str> {
+    names(root, path).pop().filter(|name| path.len() == root.len() + 1 + name.len())
+}
+
 /// How much of `bytes` shows `path`, which may change color or wrap on the way.
 fn shown(path: &str, bytes: &[u8]) -> Option<usize> {
     let mut at = 0;
@@ -89,13 +94,63 @@ fn shown(path: &str, bytes: &[u8]) -> Option<usize> {
     Some(at)
 }
 
-/// The length of the OSC, DCS or APC string `bytes` start with. Its text is not on screen.
-fn string(bytes: &[u8]) -> Option<usize> {
-    if !matches!(bytes, [0x1b, b']' | b'P' | b'_' | b'^' | b'X', ..]) {
-        return None;
+/// The length of the escape sequence `bytes` start with. Its text is not on screen.
+fn escape(bytes: &[u8]) -> Option<usize> {
+    let end = |from: usize, last: fn(&u8) -> bool| bytes.iter().skip(from).position(last).map(|at| from + at);
+    let len = match bytes {
+        [0x1b, b'[', ..] => end(2, |b| (0x40..=0x7e).contains(b)).map(|at| at + 1),
+        [0x1b, b']' | b'P' | b'_' | b'^' | b'X', ..] => {
+            end(2, |b| matches!(b, 7 | 0x1b)).map(|at| at + if bytes[at] == 7 { 1 } else { 2 })
+        }
+        [0x1b, b'(' | b')', ..] => Some(3),
+        [0x1b, ..] => Some(2),
+        _ => return None,
+    };
+    Some(len.unwrap_or(bytes.len()).min(bytes.len()))
+}
+
+/// The local path a program's own link (OSC 8) opens.
+fn file_link(sequence: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(sequence.strip_prefix(b"\x1b]8;")?).ok()?;
+    let uri = text.trim_end_matches(['\x07', '\x1b', '\\']).split_once(';')?.1.strip_prefix("file://")?;
+    let mut path = Vec::new();
+    let mut rest = uri[uri.find('/')?..].bytes();
+    while let Some(b) = rest.next() {
+        path.push(if b == b'%' {
+            let hex = [rest.next()?, rest.next()?];
+            u8::from_str_radix(std::str::from_utf8(&hex).ok()?, 16).ok()?
+        } else {
+            b
+        });
     }
-    let end = bytes.iter().skip(2).position(|b| matches!(b, 7 | 0x1b)).map_or(bytes.len(), |at| at + 2);
-    Some(end)
+    String::from_utf8(path).ok()
+}
+
+/// The programs' own links to files in `bytes`: the text shown, which ends the path, and the path.
+/// A repaint has only the text.
+pub(super) fn labels(bytes: &[u8]) -> Vec<(String, String)> {
+    let mut found = Vec::new();
+    let mut open: Option<(Vec<u8>, String)> = None;
+    let mut rest = bytes;
+    while !rest.is_empty() {
+        let len = escape(rest).unwrap_or(1);
+        if rest.starts_with(b"\x1b]8;") {
+            if let Some((label, path)) = open.take()
+                && let Ok(label) = String::from_utf8(label)
+                && label.contains('.')
+                && path.ends_with(&label)
+            {
+                found.push((label, path));
+            }
+            open = file_link(&rest[..len]).map(|path| (Vec::new(), path));
+        } else if rest[0] != 0x1b
+            && let Some((label, _)) = &mut open
+        {
+            label.push(rest[0]);
+        }
+        rest = &rest[len..];
+    }
+    found
 }
 
 impl Links {
@@ -127,34 +182,72 @@ impl Links {
         Some(Self { root, addr, tickets, task })
     }
 
-    /// Makes the exported paths in `out` clickable (OSC 8) and leaves how they look alone.
-    /// `screen` is the text `out` paints, where a wrapped path is still whole.
-    pub(crate) fn embed(&self, out: Vec<u8>, screen: &str) -> Vec<u8> {
+    /// Makes the exported files `out` mentions clickable (OSC 8) and leaves how it looks alone:
+    /// their paths, and links of the program's own, which open nothing on the phone.
+    /// For a repaint, `screen` is its text, where a wrapped path is still whole, and
+    /// `labels` are the links it lost.
+    pub(crate) fn embed<'a>(
+        &self,
+        out: Vec<u8>,
+        screen: &str,
+        labels: impl IntoIterator<Item = &'a (String, String)>,
+    ) -> Vec<u8> {
         let Some(root) = self.root.to_str() else { return out };
+        let home = std::env::var("HOME").ok().and_then(|home| Some(format!("~{}", root.strip_prefix(&home)?)));
         let text = String::from_utf8_lossy(&out);
-        let mut paths: Vec<_> = names(root, &text).into_iter().chain(names(root, screen)).collect();
-        if paths.is_empty() {
+        // What is shown, and the file it opens.
+        let mut shows: Vec<(String, String)> = labels
+            .into_iter()
+            .filter_map(|(label, path)| Some((label.clone(), exported(root, path)?.to_owned())))
+            .collect();
+        for dir in [Some(root), home.as_deref()].into_iter().flatten() {
+            let found = names(dir, &text).into_iter().chain(names(dir, screen));
+            shows.extend(found.map(|name| (format!("{dir}/{name}"), name.to_owned())));
+        }
+        if shows.is_empty() && !text.contains(";file://") {
             return out;
         }
-        // The longest first: one name can begin another.
-        paths.sort_unstable_by_key(|name| (std::cmp::Reverse(name.len()), *name));
-        paths.dedup();
-        let paths: Vec<_> = paths.into_iter().map(|name| (format!("{root}/{name}"), name)).collect();
+        // The longest first: one can begin another.
+        shows.sort_unstable_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.cmp(b)));
+        shows.dedup();
+        let word = |b: Option<&u8>| b.is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-'));
         let mut linked = Vec::with_capacity(out.len() + 128);
         let mut rest = out.as_slice();
+        let mut before = 0;
+        let mut inside = false; // a link of the program's own
         while let Some(&b) = rest.first() {
-            let mut len = string(rest).unwrap_or(1);
-            let hit = paths.iter().filter(|_| b == b'/').find_map(|(path, name)| Some((shown(path, rest)?, name)));
-            if let Some((n, name)) = hit
-                && let Some(url) = self.url(name)
-            {
-                len = n;
-                linked.extend_from_slice(format!("\x1b]8;;{url}\x1b\\").as_bytes());
-                linked.extend_from_slice(&rest[..n]);
-                linked.extend_from_slice(b"\x1b]8;;\x1b\\");
-            } else {
-                linked.extend_from_slice(&rest[..len]);
+            if let Some(len) = escape(rest) {
+                let (sequence, after) = rest.split_at(len);
+                let path = file_link(sequence);
+                match path.as_deref().and_then(|path| exported(root, path)).and_then(|name| self.url(name)) {
+                    Some(url) => linked.extend_from_slice(format!("\x1b]8;;{url}\x1b\\").as_bytes()),
+                    None => linked.extend_from_slice(sequence),
+                }
+                if let Some(link) = sequence.strip_prefix(b"\x1b]8;") {
+                    let uri = link.iter().position(|b| *b == b';').map_or(&link[..0], |at| &link[at + 1..]);
+                    inside = !matches!(uri.first(), None | Some(7 | 0x1b));
+                }
+                // Moving the cursor starts new text; a change of color does not.
+                if sequence.starts_with(b"\x1b[") && !sequence.ends_with(b"m") {
+                    before = 0;
+                }
+                rest = after;
+                continue;
             }
+            let hit =
+                shows.iter().filter(|_| !inside && before != b'.' && !word(Some(&before))).find_map(|(show, name)| {
+                    let len = shown(show, rest).filter(|len| !word(rest.get(*len)))?;
+                    Some((len, self.url(name)?))
+                });
+            let len = hit.as_ref().map_or(1, |(len, _)| *len);
+            if let Some((_, url)) = &hit {
+                linked.extend_from_slice(format!("\x1b]8;;{url}\x1b\\").as_bytes());
+            }
+            linked.extend_from_slice(&rest[..len]);
+            if hit.is_some() {
+                linked.extend_from_slice(b"\x1b]8;;\x1b\\");
+            }
+            before = if hit.is_some() { 0 } else { b };
             rest = &rest[len..];
         }
         linked
@@ -246,7 +339,9 @@ mod tests {
         let local = Ipv4Addr::LOCALHOST;
         let links = Links::listen(local, local, dir.clone()).await.unwrap();
         let root = dir.to_str().unwrap();
-        let embed = |out: &str, screen: &str| String::from_utf8(links.embed(out.into(), screen)).unwrap();
+        let embed = |out: &str, screen: &str| {
+            String::from_utf8(links.embed(out.into(), screen, &labels(out.as_bytes()))).unwrap()
+        };
         let url = links.url("example file.png").unwrap();
         let link = |shown: &str| format!("\x1b]8;;{url}\x1b\\{shown}\x1b]8;;\x1b\\");
         let path = format!("{root}/example file.png");
@@ -260,6 +355,20 @@ mod tests {
         // Titles and other links carry paths that are not on screen.
         let title = format!("\x1b]0;{path}\x07");
         assert_eq!(embed(&format!("{title}{path}"), ""), format!("{title}{}", link(&path)));
+        // A program's own link opens on this machine only: the same text gets the phone's URL.
+        let folder = dir.file_name().unwrap().to_str().unwrap();
+        let label = format!("{folder}/example file.png");
+        let own = |uri: &str| format!("\x1b]8;id=a;{uri}\x07{folder}/example \x1b[1mfile.png\x1b]8;;\x07");
+        let local = own(&format!("file://{}", path.replace(' ', "%20")));
+        assert_eq!(embed(&local, ""), own("").replace("\x1b]8;id=a;\x07", &format!("\x1b]8;;{url}\x1b\\")));
+        let elsewhere = own("file:///etc/example%20file.png");
+        assert_eq!(embed(&elsewhere, ""), elsewhere);
+        // A repaint has lost that link, but not where it led.
+        let known = labels(local.as_bytes());
+        assert_eq!(known, [(label.clone(), path.clone())]);
+        let repaint = |out: &str| String::from_utf8(links.embed(out.into(), "", &known)).unwrap();
+        assert_eq!(repaint(&format!("\x1b[2H{label}\r\n")), format!("\x1b[2H{}\r\n", link(&label)));
+        assert_eq!(repaint(&format!("other/{label}")), format!("other/{label}"));
         let key = url.rsplit('/').next().unwrap();
         async fn fetch(addr: SocketAddr, key: &str) -> Vec<u8> {
             let mut client = TcpStream::connect(addr).await.unwrap();

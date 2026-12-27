@@ -37,7 +37,7 @@ fn links_only_for_exported_files() {
         names("/tmp/reports/報告.docx，/tmp/reports/a (1).pptx and `/tmp/reports/a.xlsx`"),
         ["報告.docx", "a (1).pptx", "a.xlsx"]
     );
-    assert_eq!(names("寫到 /tmp/reports/v1.2 final.pdf裡面。"), ["v1.2 final.pdf"]);
+    assert_eq!(names("寫到/tmp/reports/v1.2 final.pdf裡面。"), ["v1.2 final.pdf"]);
     for bad in [
         "/tmp/reports/../a.png",
         "/tmp/reports/.env",

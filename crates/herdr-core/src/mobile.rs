@@ -37,7 +37,7 @@ pub(crate) fn live<'a>(filter: &mut Option<Box<Filter>>, bytes: &'a [u8]) -> Cow
     let Some(filter) = filter else { return Cow::Borrowed(bytes) };
     let out = filter.output(bytes);
     Cow::Owned(match filter.conn.mobile.get() {
-        Some(Some(links)) => links.embed(out, ""),
+        Some(Some(links)) => links.embed(out, "", None),
         _ => out,
     })
 }
@@ -57,7 +57,9 @@ pub(crate) fn paint<'a>(
     }
     let out = filter.output(paint);
     let out = match filter.conn.mobile.get() {
-        Some(Some(links)) => links.embed(out, &screen.visible_text()),
+        Some(Some(links)) => {
+            links.embed(out, &screen.visible_text(), relay.iter().flat_map(|relay| &relay.images.labels))
+        }
         _ => out,
     };
     Cow::Owned(out)
