@@ -8,8 +8,8 @@ use std::time::Duration;
 
 #[derive(Deserialize, Default)]
 pub struct Config {
-    /// SSH source address for mobile display compatibility.
-    pub mobile_peer: Option<std::net::Ipv4Addr>,
+    /// SSH source of mobile viewers: a phone's address, or a range such as Tailscale's `100.64.0.0/10`.
+    pub mobile_peer: Option<crate::mobile::Phones>,
     /// Folders whose files open on the phone: one path, or a list.
     #[serde(default, deserialize_with = "folders")]
     pub mobile_share: Vec<std::path::PathBuf>,

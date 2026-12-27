@@ -10,8 +10,32 @@ use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 
-pub(crate) fn selected(peer: Option<Ipv4Addr>, ssh: &str) -> bool {
-    peer.is_some() && ssh.split_whitespace().next().and_then(|s| s.parse().ok()) == peer
+/// The addresses phones connect from: one, or a range in CIDR notation.
+#[derive(serde::Deserialize)]
+#[serde(try_from = "String")]
+pub struct Phones {
+    net: Ipv4Addr,
+    bits: u32,
+}
+
+impl TryFrom<String> for Phones {
+    type Error = String;
+
+    fn try_from(text: String) -> Result<Self, String> {
+        let (net, bits) = text.split_once('/').unwrap_or((&text, "32"));
+        match (net.parse(), bits.parse()) {
+            (Ok(net), Ok(bits @ 0..=32)) => Ok(Self { net, bits }),
+            _ => Err(format!("`{text}` is not an IPv4 address or a range like 100.64.0.0/10")),
+        }
+    }
+}
+
+/// The phone an SSH connection came from, if it is one of `phones`.
+pub(crate) fn selected(phones: Option<&Phones>, ssh: &str) -> Option<Ipv4Addr> {
+    let Phones { net, bits } = phones?;
+    let from: Ipv4Addr = ssh.split_whitespace().next()?.parse().ok()?;
+    let differs = u32::from(from) ^ u32::from(*net);
+    (differs.checked_shr(32 - bits).unwrap_or(0) == 0).then_some(from)
 }
 
 /// `hc connect` tells the core which SSH address its viewer came from.
@@ -25,10 +49,11 @@ pub(crate) fn mark(line: &mut Vec<u8>) {
     }
 }
 
-/// Makes a connection from the configured phone a mobile one.
+/// Makes a connection from a configured phone a mobile one. Its file links open only on that phone.
 pub(crate) async fn join(cfg: crate::config::Config, conn: &Conn, hello: &serde_json::Value) {
-    if hello["core"].is_null() && selected(cfg.mobile_peer, hello["mobile_ssh"].as_str().unwrap_or_default()) {
-        let _ = conn.mobile.set(links::Links::start(cfg).await);
+    let phone = selected(cfg.mobile_peer.as_ref(), hello["mobile_ssh"].as_str().unwrap_or_default());
+    if let Some(phone) = phone.filter(|_| hello["core"].is_null()) {
+        let _ = conn.mobile.set(links::Links::start(cfg, phone).await);
     }
 }
 

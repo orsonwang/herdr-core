@@ -268,8 +268,7 @@ fn unplaced(path: &str) -> &str {
 }
 
 impl Links {
-    pub(crate) async fn start(cfg: crate::config::Config) -> Option<Self> {
-        let peer = cfg.mobile_peer?;
+    pub(crate) async fn start(cfg: crate::config::Config, peer: Ipv4Addr) -> Option<Self> {
         let host = cfg.mobile_bind?;
         let tail = |ip: Ipv4Addr| u32::from(ip) >> 22 == u32::from(Ipv4Addr::new(100, 64, 0, 0)) >> 22;
         let roots: Vec<_> = cfg

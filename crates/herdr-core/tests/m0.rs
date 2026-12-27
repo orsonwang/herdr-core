@@ -279,7 +279,7 @@ fn mobile_connect_changes_only_its_live_view() {
     let s = Session::new();
     let config = s.root.join("config/herdr-core");
     std::fs::create_dir_all(&config).unwrap();
-    std::fs::write(config.join("config.toml"), "mobile_peer = '100.64.1.2'\n").unwrap();
+    std::fs::write(config.join("config.toml"), "mobile_peer = '100.64.0.0/10'\n").unwrap();
     let seq = "\x1b_Ga=T,U=1,c=1,r=1,i=1,q=2,f=24,s=1,v=1;/wAA\x1b\\\x1b[38;2;0;0;1m\u{10eeee}\u{305}\u{305}\x1b[0m";
     let t = run(&s, &["sh", "-c", &format!("read x; printf '%s' '{seq}DONE'; sleep 30")]);
     let mut desktop = Viewer::attach(&s, &t, 80, 24, json!({}));
