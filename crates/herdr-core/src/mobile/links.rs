@@ -109,6 +109,23 @@ fn escape(bytes: &[u8]) -> Option<usize> {
     Some(len.unwrap_or(bytes.len()).min(bytes.len()))
 }
 
+/// The text `bytes` show. Only a change of color leaves it in one piece.
+fn plain(bytes: &[u8]) -> String {
+    let mut text = Vec::with_capacity(bytes.len());
+    let mut rest = bytes;
+    while let Some(&b) = rest.first() {
+        let len = escape(rest);
+        let (sequence, after) = rest.split_at(len.unwrap_or(1));
+        match len {
+            None => text.push(b),
+            Some(_) if sequence.starts_with(b"\x1b[") && sequence.ends_with(b"m") => {}
+            Some(_) => text.push(b'\n'),
+        }
+        rest = after;
+    }
+    String::from_utf8_lossy(&text).into_owned()
+}
+
 /// The local path a program's own link (OSC 8) opens.
 fn file_link(sequence: &[u8]) -> Option<String> {
     let text = std::str::from_utf8(sequence.strip_prefix(b"\x1b]8;")?).ok()?;
@@ -194,7 +211,7 @@ impl Links {
     ) -> Vec<u8> {
         let Some(root) = self.root.to_str() else { return out };
         let home = std::env::var("HOME").ok().and_then(|home| Some(format!("~{}", root.strip_prefix(&home)?)));
-        let text = String::from_utf8_lossy(&out);
+        let text = plain(&out);
         // What is shown, and the file it opens.
         let mut shows: Vec<(String, String)> = labels
             .into_iter()
@@ -204,7 +221,7 @@ impl Links {
             let found = names(dir, &text).into_iter().chain(names(dir, screen));
             shows.extend(found.map(|name| (format!("{dir}/{name}"), name.to_owned())));
         }
-        if shows.is_empty() && !text.contains(";file://") {
+        if shows.is_empty() && !out.windows(8).any(|part| part == b";file://") {
             return out;
         }
         // The longest first: one can begin another.
@@ -352,6 +369,10 @@ mod tests {
         let (a, b) = path.split_at(root.len() + 4);
         let wrapped = format!("{a}\x1b[0m\r\n\x1b[34m{b}");
         assert_eq!(embed(&wrapped, &path), link(&wrapped));
+        // Live output has no repaint's text to go by: a sequence ends in a letter, not a word.
+        for before in ["\x1b[3;1H", "\x1b[0m", "\x1b[2K\x1b[3G"] {
+            assert_eq!(embed(&format!("{before}{path}"), ""), format!("{before}{}", link(&path)));
+        }
         // Titles and other links carry paths that are not on screen.
         let title = format!("\x1b]0;{path}\x07");
         assert_eq!(embed(&format!("{title}{path}"), ""), format!("{title}{}", link(&path)));
